@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { pool, transaction } from './db.js';
 import { actorFor } from './register.js';
-import { BusinessError, checkStore, decimalQuantity, id, milli, money, mutate, parse, quantity, version } from './http.js';
+import { BusinessError, checkStore, decimalQuantity, id, milli, money, mutate, parse, quantity, reasonText, requireSupervisor, version } from './http.js';
 import { checkVersion, lockStock, openShift, orderDetail, ownedOrder } from './order-store.js';
 import { recordHardwareEvent } from './hardware.js';
 import type { PoolClient } from 'pg';
@@ -19,7 +19,12 @@ async function assertMemberVisible(client: PoolClient, storeId: string, memberId
 }
 
 const orderParams = z.object({ orderId: id });
-const linesSchema = z.array(z.object({ skuId: id, quantity })).max(80)
+const linesSchema = z.array(z.object({
+  skuId: id,
+  quantity,
+  unitPriceMinor: money.optional(),
+  priceOverrideReason: reasonText.optional(),
+})).max(80)
   .refine(lines => new Set(lines.map(line => line.skuId)).size === lines.length, '相同规格请合并数量');
 
 export function orderRoutes(api: FastifyInstance) {
@@ -71,14 +76,25 @@ export function orderRoutes(api: FastifyInstance) {
   api.put('/orders/:orderId/cart', async request => {
     const actor=await actorFor(request);
     const {orderId}=parse(orderParams,request.params);
-    const body=parse(z.object({expectedVersion:version,lines:linesSchema,memberId:id.nullable().optional()}),request.body);
+    const body=parse(z.object({
+      expectedVersion:version,
+      lines:linesSchema,
+      memberId:id.nullable().optional(),
+      discountMinor:money.optional(),
+      discountReason:reasonText.optional(),
+    }),request.body);
     return transaction(async client => {
       const initial=await ownedOrder(client,actor,orderId);
       await openShift(client,actor,initial.shift_id);
       const order=await ownedOrder(client,actor,orderId,true);
       checkVersion(order,body.expectedVersion,'DRAFT');
       if(body.memberId) await assertMemberVisible(client,actor.storeId,body.memberId);
-      let total=0n;
+      const priorOverrides = new Map((await client.query(
+        `SELECT sku_id, unit_price_minor::text AS unit_price_minor, price_override_reason, price_override_by
+           FROM order_lines WHERE order_id=$1 AND price_override_reason IS NOT NULL`,
+        [orderId],
+      )).rows.map(row => [row.sku_id as string, row]));
+      let subtotal=0n;
       await client.query('DELETE FROM order_lines WHERE order_id=$1',[orderId]);
       for(const line of body.lines) {
         const {rows:[sku]}=await client.query(
@@ -89,15 +105,63 @@ export function orderRoutes(api: FastifyInstance) {
              WHERE s.id=$1 AND p.store_id=$2 AND p.status='ACTIVE' AND s.status='ACTIVE'`,[line.skuId,actor.storeId],
         );
         if(!sku) throw new BusinessError(422,'SKU_UNAVAILABLE','商品规格不可用');
+        const listPrice=BigInt(sku.price_minor);
+        const prior=priorOverrides.get(line.skuId);
+        let unitPrice=listPrice;
+        let overrideReason: string | null = null;
+        let overrideBy: string | null = null;
+        if(line.unitPriceMinor !== undefined) {
+          unitPrice=BigInt(line.unitPriceMinor);
+          if(unitPrice !== listPrice) {
+            requireSupervisor(actor);
+            if(!line.priceOverrideReason) {
+              throw new BusinessError(422,'PRICE_OVERRIDE_REASON_REQUIRED','改价须填写授权原因');
+            }
+            overrideReason=line.priceOverrideReason;
+            overrideBy=actor.staffId;
+          }
+        } else if(prior) {
+          unitPrice=BigInt(prior.unit_price_minor);
+          overrideReason=prior.price_override_reason;
+          overrideBy=prior.price_override_by;
+        }
         const units=milli(line.quantity);
-        const lineAmount=(units*BigInt(sku.price_minor)+500n)/1000n;
-        total+=lineAmount;
-        await client.query('INSERT INTO order_lines VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)',
-          [randomUUID(),orderId,sku.id,sku.pool_id,sku.name,sku.spec,units.toString(),sku.price_minor,lineAmount.toString()]);
+        const lineAmount=(units*unitPrice+500n)/1000n;
+        subtotal+=lineAmount;
+        await client.query(
+          `INSERT INTO order_lines(
+             id,order_id,sku_id,pool_id,product_name,spec,quantity,
+             unit_price_minor,payable_minor,list_price_minor,price_override_reason,price_override_by
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+          [randomUUID(),orderId,sku.id,sku.pool_id,sku.name,sku.spec,units.toString(),
+            unitPrice.toString(),lineAmount.toString(),listPrice.toString(),overrideReason,overrideBy],
+        );
       }
+      let discount=body.discountMinor !== undefined ? BigInt(body.discountMinor) : BigInt(order.discount_minor ?? 0);
+      let discountReason = body.discountReason ?? order.discount_reason ?? null;
+      let discountBy = order.discount_by ?? null;
+      if(body.discountMinor !== undefined || body.discountReason !== undefined) {
+        if(discount > 0n) {
+          requireSupervisor(actor);
+          if(!body.discountReason && !order.discount_reason) {
+            throw new BusinessError(422,'DISCOUNT_REASON_REQUIRED','整单优惠须填写授权原因');
+          }
+          discountReason = body.discountReason ?? order.discount_reason;
+          discountBy = actor.staffId;
+        } else {
+          discountReason = null;
+          discountBy = null;
+        }
+      }
+      if(discount > subtotal) throw new BusinessError(422,'DISCOUNT_TOO_LARGE','整单优惠不能超过商品小计');
+      const payable = subtotal - discount;
       await client.query(
-        'UPDATE orders SET payable_minor=$2,version=version+1,member_id=CASE WHEN $3::boolean THEN $4 ELSE member_id END WHERE id=$1',
-        [orderId,total.toString(),body.memberId!==undefined,body.memberId??null],
+        `UPDATE orders SET subtotal_minor=$2, discount_minor=$3, discount_reason=$4, discount_by=$5,
+                payable_minor=$6, version=version+1,
+                member_id=CASE WHEN $7::boolean THEN $8 ELSE member_id END
+          WHERE id=$1`,
+        [orderId, subtotal.toString(), discount.toString(), discountReason, discountBy, payable.toString(),
+          body.memberId!==undefined, body.memberId??null],
       );
       return orderDetail(client,actor.storeId,orderId);
     });
@@ -116,7 +180,9 @@ export function orderRoutes(api: FastifyInstance) {
       const stock=await lockStock(client,orderId);
       if(!stock.length) throw new BusinessError(409,'EMPTY_CART','请先添加商品');
       for(const line of stock) {
-        if(line.price_minor!==line.unit_price_minor) throw new BusinessError(409,'QUOTE_CHANGED','商品价格已变化，请重新报价');
+        if(!line.price_override_reason && line.price_minor!==line.unit_price_minor) {
+          throw new BusinessError(409,'QUOTE_CHANGED','商品价格已变化，请重新报价');
+        }
         const available=BigInt(line.on_hand)-BigInt(line.reserved);
         if(available<BigInt(line.quantity)) throw new BusinessError(409,'OUT_OF_STOCK','可售库存不足',{
           skuId:line.sku_id,availableQty:decimalQuantity(available),

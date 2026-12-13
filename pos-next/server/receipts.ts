@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { pool } from './db.js';
 import { BusinessError, id, mutate, parse, reasonText, requireSupervisor } from './http.js';
 import { actorFor } from './register.js';
+import { recordHardwareEvent } from './hardware.js';
 
 type Reader = Pick<PoolClient, 'query'>;
 const orderParams = z.object({orderId:id});
@@ -103,6 +104,16 @@ export function receiptRoutes(api: FastifyInstance) {
       }
       await client.query('UPDATE receipt_print_attempts SET status=$2,result_note=$3,reported_by=$4,reported_at=now() WHERE id=$1',
         [attemptId,body.result,body.reason ?? null,actor.staffId]);
+      if (body.result === 'SUCCESS') {
+        await recordHardwareEvent(client, {
+          storeId: actor.storeId,
+          registerId: actor.registerId,
+          staffId: actor.staffId,
+          kind: 'PRINT_LAB',
+          sourceRef: attemptId,
+          note: attempt.original_attempt_id ? '小票补打出纸确认' : '小票初打出纸确认',
+        });
+      }
       return {...await printAttempt(client,attemptId),recorded:true};
     });
   });

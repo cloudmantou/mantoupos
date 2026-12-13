@@ -130,6 +130,67 @@ export function memberRoutes(api: FastifyInstance) {
     return { walletId, items: [...legacy, ...current] };
   });
 
+  api.post('/stores/:storeId/wallets/:walletId/adjustments', async (request, reply) => {
+    const actor = await actorFor(request);
+    requireSupervisor(actor);
+    const { storeId, walletId } = parse(z.object({ storeId: id, walletId: id }), request.params);
+    checkStore(actor, storeId);
+    const body = parse(z.object({
+      amountMinor: z.string().regex(/^-?(0|[1-9]\d{0,11})$/),
+      expectedWalletVersion: version,
+      reason: reasonText,
+    }), request.body);
+    if (body.amountMinor === '0' || body.amountMinor === '-0') {
+      throw new BusinessError(422, 'INVALID_INPUT', '调整金额不能为 0');
+    }
+    return mutate(request, reply, actor, 'wallet-adjust', { storeId, walletId, ...body }, async client => {
+      const { rows: [wallet] } = await client.query(
+        `SELECT w.id, w.balance_minor, w.reserved_minor, w.version, w.status, a.can_view
+           FROM member_wallets w
+           JOIN wallet_store_access a ON a.wallet_id=w.id AND a.store_id=$1
+          WHERE w.id=$2 FOR UPDATE OF w`,
+        [storeId, walletId],
+      );
+      if (!wallet?.can_view) throw new BusinessError(404, 'WALLET_NOT_FOUND', '未找到本店可调整的钱包');
+      if (wallet.status !== 'ACTIVE') {
+        throw new BusinessError(409, 'WALLET_ADJUST_BLOCKED', '仅正常状态钱包可做余款调整');
+      }
+      if (wallet.version !== body.expectedWalletVersion) {
+        throw new BusinessError(409, 'WALLET_VERSION_CONFLICT', '钱包余额已变化，请重新查询');
+      }
+      const delta = BigInt(body.amountMinor);
+      const nextBalance = BigInt(wallet.balance_minor) + delta;
+      if (nextBalance < 0n) {
+        throw new BusinessError(422, 'INSUFFICIENT_WALLET', '调整后余额不能为负', {
+          balanceMinor: wallet.balance_minor.toString(),
+          amountMinor: body.amountMinor,
+        });
+      }
+      if (nextBalance < BigInt(wallet.reserved_minor)) {
+        throw new BusinessError(422, 'WALLET_RESERVED', '调整后余额不能低于已预留金额');
+      }
+      const adjustId = randomUUID();
+      const { rows: [saved] } = await client.query(
+        `UPDATE member_wallets SET balance_minor=$2, version=version+1
+          WHERE id=$1 RETURNING balance_minor, version`,
+        [walletId, nextBalance.toString()],
+      );
+      await client.query(
+        `INSERT INTO wallet_entries(id,wallet_id,store_id,kind,amount_minor,balance_after_minor,source_ref)
+         VALUES ($1,$2,$3,'ADJUST',$4,$5,$6)`,
+        [randomUUID(), walletId, storeId, body.amountMinor, saved.balance_minor, adjustId],
+      );
+      return {
+        adjustId,
+        walletId,
+        amountMinor: body.amountMinor,
+        balanceMinor: saved.balance_minor.toString(),
+        version: saved.version,
+        reason: body.reason,
+      };
+    });
+  });
+
   api.post('/stores/:storeId/wallets/:walletId/topups', async (request, reply) => {
     const actor = await actorFor(request);
     const { storeId, walletId } = parse(z.object({ storeId: id, walletId: id }), request.params);

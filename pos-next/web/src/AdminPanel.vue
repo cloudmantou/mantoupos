@@ -69,6 +69,10 @@ const hwRegister = ref('T1');
 const hwDevice = ref<'SCANNER' | 'PRINTER' | 'DRAWER'>('SCANNER');
 const hwResult = ref<'PASS' | 'FAIL' | 'SKIP'>('PASS');
 const hwCheckNote = ref('本机验收通过');
+const adjustWalletId = ref('');
+const adjustAmount = ref('1.00');
+const adjustSigned = ref<'CREDIT' | 'DEBIT'>('CREDIT');
+const walletAdjustReason = ref('余款调整');
 
 async function run(work: () => Promise<void>) {
   if (active.value) return;
@@ -100,6 +104,7 @@ async function load() {
   if (!roleStaff.value && staff.value[0]) roleStaff.value = staff.value[0].staffId;
   if (!skuProductId.value && products.value[0]) skuProductId.value = products.value[0].productId;
   if (!hwRegister.value) hwRegister.value = props.register.registerId;
+  if (!adjustWalletId.value && wallets.value[0]) adjustWalletId.value = wallets.value[0].walletId;
 }
 
 onMounted(() => run(load));
@@ -227,6 +232,28 @@ function saveHardwareCheck() {
     await load();
   });
 }
+
+function adjustWallet() {
+  return run(async () => {
+    const magnitude = cashMinor(adjustAmount.value);
+    if (!magnitude || BigInt(magnitude) <= 0n) {
+      error.value = '请输入有效调整金额';
+      return;
+    }
+    const item = wallets.value.find(row => row.walletId === adjustWalletId.value);
+    if (!item) { error.value = '请选择钱包'; return; }
+    const wallet = await api<{ walletId: string; version: number }>(
+      '/stores/STORE-01/members/' + item.memberId + '/wallet',
+    );
+    const amountMinor = adjustSigned.value === 'DEBIT' ? '-' + magnitude : magnitude;
+    await api('/stores/STORE-01/wallets/' + item.walletId + '/adjustments', 'POST', {
+      amountMinor,
+      expectedWalletVersion: wallet.version,
+      reason: walletAdjustReason.value.trim(),
+    }, crypto.randomUUID());
+    await load();
+  });
+}
 </script>
 
 <template>
@@ -340,6 +367,25 @@ function saveHardwareCheck() {
         </div>
         <p class="muted">可用 {{ formatMoney(item.availableMinor) }} · 期初 {{ item.openingStatus }} · 钱包 {{ item.walletStatus }}</p>
       </article>
+      <form class="operation-fields section-rule" @submit.prevent="adjustWallet">
+        <h3>余款调整（ADJUST）</h3>
+        <label>钱包
+          <select v-model="adjustWalletId">
+            <option v-for="item in wallets" :key="item.walletId" :value="item.walletId">
+              {{ item.displayName }} · {{ item.memberNo }} · {{ formatMoney(item.availableMinor) }}
+            </option>
+          </select>
+        </label>
+        <label>方向
+          <select v-model="adjustSigned">
+            <option value="CREDIT">调增</option>
+            <option value="DEBIT">调减</option>
+          </select>
+        </label>
+        <label>金额（元） <input v-model="adjustAmount" inputmode="decimal" required></label>
+        <label>原因 <input v-model="walletAdjustReason" required></label>
+        <button class="primary" :disabled="active">确认调整</button>
+      </form>
     </div>
 
     <div v-else-if="tab === 'hardware'" class="panel">

@@ -38,7 +38,10 @@ export async function orderDetail(client: Reader, storeId: string, orderId: stri
         SELECT jsonb_agg(jsonb_build_object(
           'orderLineId', l.id, 'skuId', l.sku_id, 'stockPoolId', l.pool_id,
           'name', l.product_name, 'spec', l.spec, 'quantityMilli', l.quantity::text,
+          'listPriceMinor', l.list_price_minor::text,
           'unitPriceMinor', l.unit_price_minor::text, 'linePayableMinor', l.payable_minor::text,
+          'priceOverrideReason', l.price_override_reason,
+          'priceOverrideBy', l.price_override_by,
           'reservationStatus', r.status
         ) ORDER BY l.sku_id)
         FROM order_lines l LEFT JOIN reservations r ON r.line_id=l.id WHERE l.order_id=o.id
@@ -56,6 +59,10 @@ export async function orderDetail(client: Reader, storeId: string, orderId: stri
     lines: row.lines.map(({ quantityMilli, ...line }: { quantityMilli: string; [k: string]: unknown }) => ({
       ...line, quantity: decimalQuantity(quantityMilli),
     })),
+    subtotalMinor: (row.subtotal_minor ?? row.payable_minor) as string,
+    discountMinor: (row.discount_minor ?? '0') as string,
+    discountReason: row.discount_reason as string | null,
+    discountBy: row.discount_by as string | null,
     payableMinor: row.payable_minor as string, receivedMinor: received as string,
     remainingMinor: (BigInt(row.payable_minor) - BigInt(received)).toString(),
     paymentId: row.payment_id as string | null,
@@ -84,7 +91,8 @@ export function checkVersion(order: { version: number; status: string }, expecte
 export async function lockStock(client: PoolClient, orderId: string) {
   const { rows } = await client.query(
     `SELECT l.id AS line_id, l.pool_id, l.sku_id, l.quantity, i.on_hand, i.reserved,
-            s.price_minor, l.unit_price_minor, r.status AS reserve_status
+            s.price_minor, l.list_price_minor, l.unit_price_minor, l.price_override_reason,
+            r.status AS reserve_status
        FROM order_lines l JOIN inventory i ON i.pool_id=l.pool_id AND i.sku_id=l.sku_id
        JOIN skus s ON s.id=l.sku_id LEFT JOIN reservations r ON r.line_id=l.id
        WHERE l.order_id=$1 ORDER BY i.pool_id,i.sku_id FOR UPDATE OF i`, [orderId],

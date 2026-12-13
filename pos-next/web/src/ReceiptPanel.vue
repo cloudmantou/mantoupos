@@ -63,9 +63,14 @@ function report(result: Exclude<PrintStatus, 'PENDING'>, openDialog = false) {
         <h3>{{ register.storeName }}</h3>
         <p>{{ receipt.content.orderNo }} · {{ soldAt }}</p>
         <div v-for="line in receipt.content.lines" :key="line.orderLineId" class="ticket-line">
-          <span>{{ line.name }} {{ line.spec }} × {{ line.quantity }}</span><b>{{ formatMoney(line.linePayableMinor) }}</b>
+          <span>{{ line.name }} {{ line.spec }} × {{ line.quantity }}
+            <template v-if="line.priceOverrideReason">（改价）</template>
+          </span><b>{{ formatMoney(line.linePayableMinor) }}</b>
         </div>
-        <div class="ticket-line"><strong>现金实收</strong><b>{{ formatMoney(receipt.content.receivedMinor) }}</b></div>
+        <div v-if="receipt.content.discountMinor && receipt.content.discountMinor !== '0'" class="ticket-line">
+          <span>优惠</span><b>−{{ formatMoney(receipt.content.discountMinor) }}</b>
+        </div>
+        <div class="ticket-line"><strong>实收</strong><b>{{ formatMoney(receipt.content.receivedMinor) }}</b></div>
         <div class="ticket-line"><span>实交／找零</span><b>{{ formatMoney(receipt.content.tenderedMinor) }} ／ {{ formatMoney(receipt.content.changeMinor) }}</b></div>
       </article>
       <div class="operation-fields">

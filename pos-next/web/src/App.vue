@@ -46,6 +46,11 @@ const wallet = ref<WalletView | null>(null);
 const walletEntries = ref<WalletEntry[]>([]);
 const topupAmount = ref('50.00');
 const topupTender = ref('50.00');
+const discountYuan = ref('0.00');
+const discountReason = ref('整单优惠');
+const overrideSkuId = ref('');
+const overridePrice = ref('');
+const overrideReason = ref('主管授权改价');
 const inspectedShiftId = ref('');
 const cancelVisible = ref(false);
 const cashNotTaken = ref(false);
@@ -178,6 +183,47 @@ function openShift() {
   });
 }
 
+function cartPayload(current: Order, nextLines: Map<string, string>, extras: {
+  discountMinor?: string;
+  discountReason?: string;
+  priceBySku?: Record<string, { unitPriceMinor: string; priceOverrideReason: string }>;
+} = {}) {
+  const payload: {
+    expectedVersion: number;
+    lines: {
+      skuId: string;
+      quantity: string;
+      unitPriceMinor?: string;
+      priceOverrideReason?: string;
+    }[];
+    discountMinor?: string;
+    discountReason?: string;
+  } = {
+    expectedVersion: current.version,
+    lines: Array.from(nextLines, ([id, value]) => {
+      const existing = current.lines.find(line => line.skuId === id);
+      const forced = extras.priceBySku?.[id];
+      if (forced) {
+        return { skuId: id, quantity: value, unitPriceMinor: forced.unitPriceMinor, priceOverrideReason: forced.priceOverrideReason };
+      }
+      if (existing?.priceOverrideReason) {
+        return {
+          skuId: id,
+          quantity: value,
+          unitPriceMinor: existing.unitPriceMinor,
+          priceOverrideReason: existing.priceOverrideReason,
+        };
+      }
+      return { skuId: id, quantity: value };
+    }),
+  };
+  if (extras.discountMinor !== undefined) {
+    payload.discountMinor = extras.discountMinor;
+    payload.discountReason = extras.discountReason;
+  }
+  return payload;
+}
+
 async function updateLine(skuId: string, delta: number) {
   if (!shift.value) return;
   if (!order.value) {
@@ -190,14 +236,46 @@ async function updateLine(skuId: string, delta: number) {
   if (quantity > 0) lines.set(skuId, String(quantity));
   else lines.delete(skuId);
   try {
-    showOrder(await api<Order>('/orders/' + current.orderId + '/cart', 'PUT', {
-      expectedVersion: current.version,
-      lines: Array.from(lines, ([id, value]) => ({ skuId: id, quantity: value })),
-    }));
+    showOrder(await api<Order>('/orders/' + current.orderId + '/cart', 'PUT', cartPayload(current, lines)));
   } catch (reason) {
     if (reason instanceof ApiError && reason.code === 'ORDER_VERSION_CONFLICT') await checkOrder(current.orderId);
     throw reason;
   }
+}
+
+function applyDiscount() {
+  return act(async () => {
+    const current = order.value;
+    if (!current || !shift.value || current.orderStatus !== 'DRAFT' || !ownsOrder.value) return;
+    const discountMinor = cashMinor(discountYuan.value);
+    if (discountMinor === null) { error.value = '请输入有效优惠金额'; return; }
+    const lines = new Map(current.lines.map(line => [line.skuId, line.quantity]));
+    showOrder(await api<Order>('/orders/' + current.orderId + '/cart', 'PUT', cartPayload(current, lines, {
+      discountMinor,
+      discountReason: discountReason.value.trim() || undefined,
+    })));
+  });
+}
+
+function applyPriceOverride() {
+  return act(async () => {
+    const current = order.value;
+    if (!current || !shift.value || current.orderStatus !== 'DRAFT' || !ownsOrder.value) return;
+    if (!overrideSkuId.value) { error.value = '请选择要改价的商品行'; return; }
+    const unitPriceMinor = cashMinor(overridePrice.value);
+    if (unitPriceMinor === null) { error.value = '请输入有效改价金额'; return; }
+    if (!overrideReason.value.trim()) { error.value = '请填写改价原因'; return; }
+    const lines = new Map(current.lines.map(line => [line.skuId, line.quantity]));
+    if (!lines.has(overrideSkuId.value)) { error.value = '购物车中没有该商品'; return; }
+    showOrder(await api<Order>('/orders/' + current.orderId + '/cart', 'PUT', cartPayload(current, lines, {
+      priceBySku: {
+        [overrideSkuId.value]: {
+          unitPriceMinor,
+          priceOverrideReason: overrideReason.value.trim(),
+        },
+      },
+    })));
+  });
 }
 
 function scan() {
@@ -451,10 +529,10 @@ function attachMember(memberId: string) {
     if (!order.value) {
       showOrder(await api<Order>('/orders', 'POST', { storeId: 'STORE-01', shiftId: shift.value.shiftId, memberId }, crypto.randomUUID()));
     } else if (order.value.orderStatus === 'DRAFT' && ownsOrder.value) {
+      const lines = new Map(order.value.lines.map(line => [line.skuId, line.quantity]));
       showOrder(await api<Order>('/orders/' + order.value.orderId + '/cart', 'PUT', {
-        expectedVersion: order.value.version,
+        ...cartPayload(order.value, lines),
         memberId,
-        lines: order.value.lines.map(line => ({ skuId: line.skuId, quantity: line.quantity })),
       }));
     }
     await loadWallet(memberId);
@@ -615,7 +693,9 @@ function refreshOperationData() {
             <p v-if="!order?.lines.length" class="muted empty">扫描商品条码或从左侧添加商品</p>
 
             <div v-for="line in order?.lines" :key="line.skuId" class="cart-line">
-              <strong>{{ line.name }}<template v-if="line.spec"> · {{ line.spec }}</template></strong>
+              <strong>{{ line.name }}<template v-if="line.spec"> · {{ line.spec }}</template>
+                <small v-if="line.priceOverrideReason" class="muted"> · 改价 {{ formatMoney(line.unitPriceMinor) }}（挂牌 {{ formatMoney(line.listPriceMinor) }}）</small>
+              </strong>
               <div class="quantity">
                 <button v-if="canEdit" class="square" :aria-label="'减少 ' + line.skuId" @click="act(() => updateLine(line.skuId, -1))">−</button>
                 <span :data-testid="'qty-' + line.skuId">{{ line.quantity }}</span>
@@ -623,6 +703,28 @@ function refreshOperationData() {
               </div>
               <b>{{ formatMoney(line.linePayableMinor) }}</b>
             </div>
+            <form v-if="canEdit && register?.role === 'SUPERVISOR' && order?.lines.length"
+              class="operation-fields section-rule" @submit.prevent="applyPriceOverride">
+              <h3>授权改价</h3>
+              <label>商品行
+                <select v-model="overrideSkuId" required>
+                  <option disabled value="">选择规格</option>
+                  <option v-for="line in order.lines" :key="line.skuId" :value="line.skuId">
+                    {{ line.name }} · {{ line.spec || '默认' }} · 现价 {{ formatMoney(line.unitPriceMinor) }}
+                  </option>
+                </select>
+              </label>
+              <label>成交单价（元） <input v-model="overridePrice" inputmode="decimal" required></label>
+              <label>改价原因 <input v-model="overrideReason" required></label>
+              <button :disabled="active">确认改价</button>
+            </form>
+            <form v-if="canEdit && register?.role === 'SUPERVISOR' && order?.lines.length"
+              class="operation-fields" @submit.prevent="applyDiscount">
+              <h3>整单优惠</h3>
+              <label>优惠金额（元） <input v-model="discountYuan" inputmode="decimal" required></label>
+              <label>优惠原因 <input v-model="discountReason" required></label>
+              <button :disabled="active">确认优惠</button>
+            </form>
 
             <div v-if="canEdit" class="member-box">
               <form class="search" @submit.prevent="searchMembers">
@@ -649,6 +751,13 @@ function refreshOperationData() {
                   <b>{{ formatMoney(entry.amountMinor) }}</b>
                 </p>
               </div>
+            </div>
+            <div v-if="order && (order.discountMinor && order.discountMinor !== '0')" class="amount-row">
+              <span>小计</span><b>{{ formatMoney(order.subtotalMinor) }}</b>
+            </div>
+            <div v-if="order && order.discountMinor && order.discountMinor !== '0'" class="amount-row">
+              <span>优惠{{ order.discountReason ? ' · ' + order.discountReason : '' }}</span>
+              <b>−{{ formatMoney(order.discountMinor) }}</b>
             </div>
             <div class="total"><strong>应收</strong><b data-testid="payable">{{ formatMoney(payable) }}</b></div>
 

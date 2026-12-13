@@ -87,6 +87,19 @@ CREATE TABLE IF NOT EXISTS order_lines (
     UNIQUE (order_id, sku_id),
     FOREIGN KEY (pool_id, sku_id) REFERENCES inventory (pool_id, sku_id)
 );
+ALTER TABLE order_lines ADD COLUMN IF NOT EXISTS list_price_minor bigint;
+UPDATE order_lines SET list_price_minor = unit_price_minor WHERE list_price_minor IS NULL;
+ALTER TABLE order_lines ALTER COLUMN list_price_minor SET NOT NULL;
+ALTER TABLE order_lines ADD COLUMN IF NOT EXISTS price_override_reason text;
+ALTER TABLE order_lines ADD COLUMN IF NOT EXISTS price_override_by text REFERENCES staff;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS subtotal_minor bigint NOT NULL DEFAULT 0 CHECK (subtotal_minor >= 0);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_minor bigint NOT NULL DEFAULT 0 CHECK (discount_minor >= 0);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_reason text;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_by text REFERENCES staff;
+UPDATE orders o SET subtotal_minor = COALESCE((
+  SELECT sum(l.payable_minor) FROM order_lines l WHERE l.order_id = o.id
+), o.payable_minor + o.discount_minor)
+WHERE o.subtotal_minor = 0 AND (o.payable_minor > 0 OR o.discount_minor > 0);
 CREATE TABLE IF NOT EXISTS reservations (
     line_id text PRIMARY KEY REFERENCES order_lines,
     status text NOT NULL CHECK (status IN ('HELD', 'CONSUMED', 'RELEASED'))

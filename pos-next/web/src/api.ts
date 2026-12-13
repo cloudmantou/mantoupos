@@ -53,9 +53,16 @@ export type Order = OrderSummary & {
     name: string;
     spec: string;
     quantity: string;
+    listPriceMinor: string;
     unitPriceMinor: string;
     linePayableMinor: string;
+    priceOverrideReason: string | null;
+    priceOverrideBy: string | null;
   }[];
+  subtotalMinor: string;
+  discountMinor: string;
+  discountReason: string | null;
+  discountBy: string | null;
   tenderedMinor: string | null;
   changeMinor: string | null;
   paymentId: string | null;
