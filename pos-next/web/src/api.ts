@@ -59,8 +59,9 @@ export type Order = OrderSummary & {
   tenderedMinor: string | null;
   changeMinor: string | null;
   paymentId: string | null;
-  paymentMethod: 'CASH' | 'WALLET' | null;
+  paymentMethod: 'CASH' | 'WALLET' | 'WECHAT' | 'ALIPAY' | null;
   walletId: string | null;
+  channelRef: string | null;
   receiptSnapshotId: string | null;
   refundedMinor: string;
   refundReservedMinor: string;

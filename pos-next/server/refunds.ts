@@ -137,12 +137,15 @@ export function refundRoutes(api: FastifyInstance) {
             [randomUUID(), refund.original_wallet_id, actor.storeId, refund.amount_minor, credited.balance_minor, refundId],
           );
           await client.query("UPDATE refunds SET status='COMPLETED',version=version+1 WHERE id=$1", [refundId]);
+        } else if (['WECHAT', 'ALIPAY'].includes(refund.original_payment_method)) {
+          // Lab channel refund: mark completed without live provider call or cash drawer payout.
+          await client.query("UPDATE refunds SET status='COMPLETED',version=version+1 WHERE id=$1", [refundId]);
         } else {
           await client.query("UPDATE refunds SET status='PENDING_CASH_DISBURSEMENT',version=version+1 WHERE id=$1", [refundId]);
         }
       } else {
-        if (refund.original_payment_method === 'WALLET') {
-          throw conflict('WALLET_REFUND_NO_CASH', '钱包退款无需现金分派');
+        if (refund.original_payment_method !== 'CASH') {
+          throw conflict('NON_CASH_REFUND_NO_ASSIGN', '非现金退款无需现金分派');
         }
         if (refund.status !== 'PENDING_CASH_DISBURSEMENT') throw conflict('REFUND_STATUS_CONFLICT', '只有待付现退款可分派');
         if (refund.assigned_shift_id && (body.action === 'UNASSIGN_CASH' || refund.assigned_shift_id !== body.assignedShiftId)

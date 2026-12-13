@@ -46,12 +46,14 @@ export async function refundDetail(client: Reader, actor: Actor, refundId: strin
   return {
     refundId, orderId:row.order_id, refundStatus:row.status, version:row.version, reason:row.reason,
     refundPaymentId:row.payment_id, originalPaymentId:row.original_payment_id, amountMinor:row.amount_minor,
-    originalPaymentMethod:row.original_payment_method, settlement:row.original_payment_method === 'WALLET' ? 'WALLET' : 'CASH',
+    originalPaymentMethod:row.original_payment_method,
+    settlement: row.original_payment_method === 'WALLET' ? 'WALLET'
+      : ['WECHAT','ALIPAY'].includes(row.original_payment_method) ? 'CHANNEL' : 'CASH',
     refundReservedMinor:reserved ? row.amount_minor : '0',
     refundedMinor:settled ? row.amount_minor : '0',
     assignedRegisterId:row.assigned_register_id, assignedShiftId:row.assigned_shift_id,
     cashDisbursementId:row.disbursement_id, payoutShiftId:row.payout_shift_id, businessDate:row.payout_date,
-    confirmedAt:row.confirmed_at ?? (settled && row.original_payment_method === 'WALLET' ? row.created_at : null),
+    confirmedAt:row.confirmed_at ?? (settled && row.original_payment_method !== 'CASH' ? row.created_at : null),
     lines: row.lines.map(({ quantityMilli, receivedMilli, ...line }: Record<string, string>) => ({
       ...line, quantity:decimalQuantity(quantityMilli), receivedQty:decimalQuantity(receivedMilli),
       returnStatus: BigInt(receivedMilli) === BigInt(quantityMilli) ? 'RECEIVED' : 'PENDING',

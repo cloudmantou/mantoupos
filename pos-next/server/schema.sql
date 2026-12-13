@@ -105,7 +105,10 @@ CREATE TABLE IF NOT EXISTS payments (
 CREATE INDEX IF NOT EXISTS payments_shift ON payments (shift_id);
 ALTER TABLE payments ADD COLUMN IF NOT EXISTS method text NOT NULL DEFAULT 'CASH';
 ALTER TABLE payments DROP CONSTRAINT IF EXISTS payments_method_check;
-ALTER TABLE payments ADD CONSTRAINT payments_method_check CHECK (method IN ('CASH', 'WALLET'));
+ALTER TABLE payments ADD CONSTRAINT payments_method_check CHECK (method IN ('CASH', 'WALLET', 'WECHAT', 'ALIPAY'));
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS channel_ref text;
+CREATE UNIQUE INDEX IF NOT EXISTS payments_channel_ref
+    ON payments (method, channel_ref) WHERE channel_ref IS NOT NULL;
 CREATE TABLE IF NOT EXISTS receipt_snapshots (
     id text PRIMARY KEY,
     order_id text NOT NULL UNIQUE REFERENCES orders,

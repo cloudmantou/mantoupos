@@ -25,6 +25,7 @@ export async function orderDetail(client: Reader, storeId: string, orderId: stri
   const { rows: [row] } = await client.query(
     `SELECT o.*,
       p.id AS payment_id, p.method AS payment_method, p.wallet_id AS payment_wallet_id,
+      p.channel_ref AS payment_channel_ref,
       p.tendered_minor, p.received_minor, p.change_minor,
       rs.id AS receipt_id, m.display_name AS member_name,
       COALESCE((SELECT sum(rp.amount_minor) FROM refunds r JOIN refund_payments rp ON rp.refund_id=r.id
@@ -60,6 +61,7 @@ export async function orderDetail(client: Reader, storeId: string, orderId: stri
     paymentId: row.payment_id as string | null,
     paymentMethod: (row.payment_method as string | null) ?? null,
     walletId: row.payment_wallet_id as string | null,
+    channelRef: row.payment_channel_ref as string | null,
     tenderedMinor: row.tendered_minor as string | null, changeMinor: row.change_minor as string | null,
     receiptSnapshotId: row.receipt_id as string | null,
     refundedMinor: row.refunded_minor as string, refundReservedMinor: row.refund_reserved_minor as string,

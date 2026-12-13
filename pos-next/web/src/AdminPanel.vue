@@ -11,21 +11,27 @@ type Product = {
 };
 type Staff = { staffId: string; name: string; role: string; registerId: string | null };
 type Report = {
-  businessDate: string; cashReceivedMinor: string; walletReceivedMinor?: string; cashRefundedMinor: string; netCashMinor: string; paidOrderCount: number;
+  businessDate: string; cashReceivedMinor: string; walletReceivedMinor?: string; channelReceivedMinor?: string;
+  cashRefundedMinor: string; netCashMinor: string; paidOrderCount: number;
   pendingRefunds: { refundId: string; orderNo: string; amountMinor: string }[];
   shifts: { shiftId: string; registerId: string; open: boolean; expectedCashMinor: string; cashReceivedMinor: string; cashRefundedMinor: string }[];
 };
 type ExceptionItem = { exceptionId: string; kind: string; sourceRef: string; summary: string; status: string };
+type WalletAccess = {
+  memberId: string; memberNo: string; displayName: string; walletId: string; balanceMinor: string; availableMinor: string;
+  openingStatus: string; walletStatus: string; canView: boolean; canSpend: boolean;
+};
 
 const props = defineProps<{ register: RegisterContext }>();
 const emit = defineEmits<{ close: []; refresh: [] }>();
 
-const tab = ref<'catalog' | 'stock' | 'staff' | 'report' | 'exceptions'>('catalog');
+const tab = ref<'catalog' | 'stock' | 'staff' | 'wallets' | 'report' | 'exceptions'>('catalog');
 const error = ref('');
 const active = ref(false);
 const categories = ref<Category[]>([]);
 const products = ref<Product[]>([]);
 const staff = ref<Staff[]>([]);
+const wallets = ref<WalletAccess[]>([]);
 const report = ref<Report | null>(null);
 const exceptions = ref<ExceptionItem[]>([]);
 const inventory = ref<{ skuId: string; name: string; spec: string; onHandQty: string; reservedQty: string; availableQty: string }[]>([]);
@@ -62,6 +68,7 @@ async function load() {
   categories.value = (await api<{ items: Category[] }>('/catalog/categories')).items;
   products.value = (await api<{ items: Product[] }>('/catalog/products')).items;
   staff.value = (await api<{ items: Staff[] }>(store + '/staff')).items;
+  wallets.value = (await api<{ items: WalletAccess[] }>(store + '/wallets')).items;
   const dateQuery = reportDate.value ? '&businessDate=' + encodeURIComponent(reportDate.value) : '';
   report.value = await api<Report>('/reports/daily-reconciliation?storeId=STORE-01' + dateQuery);
   if (!reportDate.value) reportDate.value = report.value.businessDate;
@@ -176,6 +183,16 @@ function reviewException(item: ExceptionItem) {
     await load();
   });
 }
+
+function toggleWalletSpend(item: WalletAccess) {
+  return run(async () => {
+    await api('/stores/STORE-01/wallets/' + item.walletId + '/access', 'PUT', {
+      canSpend: !item.canSpend,
+      reason: item.canSpend ? '关闭本店钱包扣款' : '开放本店钱包扣款',
+    }, crypto.randomUUID());
+    await load();
+  });
+}
 </script>
 
 <template>
@@ -190,6 +207,7 @@ function reviewException(item: ExceptionItem) {
       <button :class="{ primary: tab === 'catalog' }" @click="tab = 'catalog'">商品目录</button>
       <button :class="{ primary: tab === 'stock' }" @click="tab = 'stock'">库存调整</button>
       <button :class="{ primary: tab === 'staff' }" @click="tab = 'staff'">员工角色</button>
+      <button :class="{ primary: tab === 'wallets' }" @click="tab = 'wallets'">钱包扣款</button>
       <button :class="{ primary: tab === 'report' }" @click="tab = 'report'">营业对账</button>
       <button :class="{ primary: tab === 'exceptions' }" @click="tab = 'exceptions'">差异审阅</button>
     </div>
@@ -275,6 +293,20 @@ function reviewException(item: ExceptionItem) {
       </form>
     </div>
 
+    <div v-else-if="tab === 'wallets'" class="panel">
+      <p class="muted">仅已核准且正常的钱包可开放本店扣款。</p>
+      <article v-for="item in wallets" :key="item.walletId" class="admin-product">
+        <div class="ledger-line">
+          <strong>{{ item.displayName }} · {{ item.memberNo }}</strong>
+          <button :disabled="active || (item.openingStatus !== 'APPROVED' || item.walletStatus !== 'ACTIVE') && !item.canSpend"
+            @click="toggleWalletSpend(item)">
+            {{ item.canSpend ? '关闭扣款' : '开放扣款' }}
+          </button>
+        </div>
+        <p class="muted">可用 {{ formatMoney(item.availableMinor) }} · 期初 {{ item.openingStatus }} · 钱包 {{ item.walletStatus }}</p>
+      </article>
+    </div>
+
     <div v-else-if="tab === 'report' && report" class="panel">
       <form class="operation-fields" @submit.prevent="loadReport">
         <label>营业日 <input v-model="reportDate" placeholder="YYYY-MM-DD" required></label>
@@ -283,6 +315,7 @@ function reviewException(item: ExceptionItem) {
       <p class="muted">营业日 {{ report.businessDate }}</p>
       <div class="ledger-line"><span>现金实收</span><b>{{ formatMoney(report.cashReceivedMinor) }}</b></div>
       <div class="ledger-line"><span>钱包实收</span><b>{{ formatMoney(report.walletReceivedMinor ?? '0') }}</b></div>
+      <div class="ledger-line"><span>扫码实收</span><b>{{ formatMoney(report.channelReceivedMinor ?? '0') }}</b></div>
       <div class="ledger-line"><span>已付现退款</span><b>{{ formatMoney(report.cashRefundedMinor) }}</b></div>
       <div class="ledger-line"><span>净现金</span><b>{{ formatMoney(report.netCashMinor) }}</b></div>
       <div class="ledger-line"><span>已收款订单</span><b>{{ report.paidOrderCount }}</b></div>

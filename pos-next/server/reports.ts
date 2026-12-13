@@ -23,6 +23,7 @@ export function reportRoutes(api: FastifyInstance) {
     const { rows: [cash] } = await pool.query(
       `SELECT COALESCE(sum(p.received_minor) FILTER (WHERE p.method='CASH'),0)::text AS "cashReceivedMinor",
               COALESCE(sum(p.received_minor) FILTER (WHERE p.method='WALLET'),0)::text AS "walletReceivedMinor",
+              COALESCE(sum(p.received_minor) FILTER (WHERE p.method IN ('WECHAT','ALIPAY')),0)::text AS "channelReceivedMinor",
               COALESCE((SELECT sum(d.amount_minor) FROM refund_cash_disbursements d
                          JOIN shifts s ON s.id=d.payout_shift_id
                         WHERE s.store_id=$1 AND d.business_date=$2::date),0)::text AS "cashRefundedMinor",
@@ -57,6 +58,7 @@ export function reportRoutes(api: FastifyInstance) {
       businessDate: date,
       cashReceivedMinor: cash.cashReceivedMinor,
       walletReceivedMinor: cash.walletReceivedMinor,
+      channelReceivedMinor: cash.channelReceivedMinor,
       cashRefundedMinor: cash.cashRefundedMinor,
       netCashMinor: (received - refunded).toString(),
       paidOrderCount: cash.paidOrderCount,

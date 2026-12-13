@@ -82,7 +82,7 @@ export function registerRoutes(api: FastifyInstance) {
     } : null;
     return { ...actor, storeName: context.storeName, businessDate: context.businessDate, shift,
       lastClosedShiftId:context.lastClosedShiftId, payoutShifts:context.payoutShifts ?? [],
-      paymentMethods: ['CASH', 'WALLET'] };
+      paymentMethods: ['CASH', 'WALLET', 'WECHAT', 'ALIPAY'] };
   });
 
   api.post('/stores/:storeId/shifts', async (request, reply) => {

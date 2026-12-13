@@ -51,6 +51,27 @@ export function memberRoutes(api: FastifyInstance) {
     return walletForStore(storeId, memberId);
   });
 
+  api.get('/stores/:storeId/wallets', async request => {
+    const actor = await actorFor(request);
+    requireSupervisor(actor);
+    const { storeId } = parse(z.object({ storeId: id }), request.params);
+    checkStore(actor, storeId);
+    const { rows } = await pool.query(
+      `SELECT m.id AS "memberId", m.member_no AS "memberNo", m.display_name AS "displayName",
+              w.id AS "walletId", w.balance_minor::text AS "balanceMinor",
+              (w.balance_minor-w.reserved_minor)::text AS "availableMinor",
+              w.opening_status AS "openingStatus", w.status AS "walletStatus",
+              a.can_view AS "canView", a.can_spend AS "canSpend"
+         FROM wallet_store_access a
+         JOIN member_wallets w ON w.id=a.wallet_id
+         JOIN members m ON m.id=w.member_id
+        WHERE a.store_id=$1
+        ORDER BY m.member_no`,
+      [storeId],
+    );
+    return { items: rows };
+  });
+
   api.put('/stores/:storeId/wallets/:walletId/access', async (request, reply) => {
     const actor = await actorFor(request);
     requireSupervisor(actor);

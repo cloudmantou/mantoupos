@@ -7,15 +7,17 @@ import RefundPanel from './RefundPanel.vue';
 import ShiftPanel from './ShiftPanel.vue';
 import AdminPanel from './AdminPanel.vue';
 
+type PaymentMethod = 'CASH' | 'WALLET' | 'WECHAT' | 'ALIPAY';
 type PaymentAttempt = {
   orderId: string;
   key: string;
   body: {
-    method: 'CASH' | 'WALLET';
+    method: PaymentMethod;
     expectedShiftId: string;
     expectedVersion: number;
     tenderedMinor?: string;
     expectedWalletVersion?: number;
+    labOutcome?: 'SUCCESS' | 'FAIL';
   };
 };
 
@@ -257,10 +259,8 @@ function cancel() {
 async function checkOrder(orderId: string) {
   const detail = await api<Order>('/orders/' + orderId);
   showOrder(detail);
-  if (detail.memberId) {
-    wallet.value = await api<WalletView>(storePath + '/members/' + detail.memberId + '/wallet');
-    walletEntries.value = (await api<{ items: WalletEntry[] }>('/wallets/' + wallet.value.walletId + '/entries')).items;
-  } else {
+  if (detail.memberId) await loadWallet(detail.memberId);
+  else {
     wallet.value = null;
     walletEntries.value = [];
   }
@@ -273,7 +273,9 @@ async function sendPayment(attempt: PaymentAttempt) {
     detail = await api<Order>('/orders/' + attempt.orderId + '/payments', 'POST', attempt.body, attempt.key);
   } catch (reason) {
     if (reason instanceof ApiError && reason.status < 500) {
-      if (reason.code === 'INSUFFICIENT_TENDER' || reason.code === 'INSUFFICIENT_WALLET') rememberPayment(null);
+      if (reason.code === 'INSUFFICIENT_TENDER' || reason.code === 'INSUFFICIENT_WALLET' || reason.code === 'CHANNEL_PAYMENT_FAILED') {
+        rememberPayment(null);
+      }
       else await checkOrder(attempt.orderId);
       if (reason.code === 'ORDER_ALREADY_PAID' && order.value?.orderStatus === 'COMPLETED') {
         await refreshContext();
@@ -284,15 +286,14 @@ async function sendPayment(attempt: PaymentAttempt) {
     }
     error.value = attempt.body.method === 'WALLET'
       ? '钱包收款结果待确认。请查询原单或重试原请求，避免重复扣款。'
-      : '收款结果待确认。请查询原单或重试原请求，避免再次收现金。';
+      : attempt.body.method === 'WECHAT' || attempt.body.method === 'ALIPAY'
+        ? '扫码收款结果待确认。请查询原单或重试原请求，避免重复扫码。'
+        : '收款结果待确认。请查询原单或重试原请求，避免再次收现金。';
     return;
   }
   showOrder(detail);
   rememberPayment(null);
-  if (detail.memberId) {
-    wallet.value = await api<WalletView>(storePath + '/members/' + detail.memberId + '/wallet');
-    walletEntries.value = (await api<{ items: WalletEntry[] }>('/wallets/' + wallet.value.walletId + '/entries')).items;
-  }
+  if (detail.memberId) await loadWallet(detail.memberId);
   await refreshContext();
   await search();
 }
@@ -335,6 +336,28 @@ function payWallet() {
     rememberPayment(attempt);
     await sendPayment(attempt);
   });
+}
+
+function payChannel(method: 'WECHAT' | 'ALIPAY', labOutcome: 'SUCCESS' | 'FAIL' = 'SUCCESS') {
+  return act(async () => {
+    const current = order.value;
+    if (!current || !ownsOrder.value || current.orderStatus !== 'PENDING_PAYMENT' || pending.value) return;
+    const attempt: PaymentAttempt = {
+      orderId: current.orderId, key: crypto.randomUUID(),
+      body: {
+        method, expectedShiftId: current.saleShiftId, expectedVersion: current.version, labOutcome,
+      },
+    };
+    rememberPayment(attempt);
+    await sendPayment(attempt);
+  });
+}
+
+function paymentLabel(method: string | null | undefined) {
+  if (method === 'WALLET') return '钱包实扣';
+  if (method === 'WECHAT') return '微信实收';
+  if (method === 'ALIPAY') return '支付宝实收';
+  return '实交现金';
 }
 
 function lookupPayment(retry: boolean) {
@@ -412,6 +435,14 @@ function searchMembers() {
   });
 }
 
+async function loadWallet(memberId: string) {
+  walletEntries.value = [];
+  const next = await api<WalletView>(storePath + '/members/' + memberId + '/wallet');
+  const entries = (await api<{ items: WalletEntry[] }>('/wallets/' + next.walletId + '/entries')).items;
+  wallet.value = next;
+  walletEntries.value = entries;
+}
+
 function attachMember(memberId: string) {
   return act(async () => {
     if (!shift.value) return;
@@ -424,8 +455,7 @@ function attachMember(memberId: string) {
         lines: order.value.lines.map(line => ({ skuId: line.skuId, quantity: line.quantity })),
       }));
     }
-    wallet.value = await api<WalletView>(storePath + '/members/' + memberId + '/wallet');
-    walletEntries.value = (await api<{ items: WalletEntry[] }>('/wallets/' + wallet.value.walletId + '/entries')).items;
+    await loadWallet(memberId);
     memberHits.value = [];
   });
 }
@@ -589,8 +619,9 @@ function refreshOperationData() {
             <div class="total"><strong>应收</strong><b data-testid="payable">{{ formatMoney(payable) }}</b></div>
 
             <template v-if="order?.orderStatus === 'COMPLETED'">
-              <div class="amount-row"><span>{{ order.paymentMethod === 'WALLET' ? '钱包实扣' : '实交现金' }}</span><b>{{ formatMoney(order.tenderedMinor) }}</b></div>
-              <div v-if="order.paymentMethod !== 'WALLET'" class="amount-row"><span>找零</span><b>{{ formatMoney(order.changeMinor) }}</b></div>
+              <div class="amount-row"><span>{{ paymentLabel(order.paymentMethod) }}</span><b>{{ formatMoney(order.tenderedMinor) }}</b></div>
+              <div v-if="order.paymentMethod === 'CASH'" class="amount-row"><span>找零</span><b>{{ formatMoney(order.changeMinor) }}</b></div>
+              <div v-if="order.channelRef" class="receipt"><span>渠道单号</span><code>{{ order.channelRef }}</code></div>
               <div class="receipt"><span>付款流水</span><code data-testid="payment-id">{{ order.paymentId }}</code></div>
               <div class="cash-actions">
                 <button :disabled="active" @click="operationPanel = 'receipt'">销售小票</button>
@@ -619,8 +650,13 @@ function refreshOperationData() {
               <label class="amount-row">实交金额（元） <input ref="tenderInput" v-model="tender" inputmode="decimal" placeholder="0.00" required @input="error = ''"></label>
               <div class="amount-row change"><span>找零</span><b>{{ formatMoney(change) }}</b></div>
               <button class="primary full" :disabled="active">确认现金收款</button>
+              <div class="cash-actions">
+                <button type="button" :disabled="active" @click="payChannel('WECHAT')">微信收款（模拟）</button>
+                <button type="button" :disabled="active" @click="payChannel('ALIPAY')">支付宝收款（模拟）</button>
+              </div>
               <button v-if="canPayWallet" type="button" class="full" :disabled="active" @click="payWallet">钱包全额支付</button>
               <p v-else-if="order.memberId && wallet && !wallet.canSpend" class="muted">本店未开放该会员钱包扣款</p>
+              <p class="muted">扫码收款当前为本机模拟通道，未接真实商户号。</p>
             </form>
             <button v-else class="primary full" :disabled="!canEdit || !order?.lines.length" @click="checkout">锁定库存</button>
             <button v-if="canEdit && order?.orderStatus === 'DRAFT' && order.lines.length" class="full" :disabled="active" @click="holdCurrent">挂单</button>

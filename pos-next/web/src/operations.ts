@@ -26,8 +26,8 @@ export type Refund = {
   reason: string;
   refundPaymentId: string;
   originalPaymentId: string;
-  originalPaymentMethod?: 'CASH' | 'WALLET';
-  settlement?: 'CASH' | 'WALLET';
+  originalPaymentMethod?: 'CASH' | 'WALLET' | 'WECHAT' | 'ALIPAY';
+  settlement?: 'CASH' | 'WALLET' | 'CHANNEL';
   amountMinor: string;
   refundReservedMinor: string;
   refundedMinor: string;

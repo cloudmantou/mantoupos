@@ -171,17 +171,21 @@ export function orderRoutes(api: FastifyInstance) {
     const actor=await actorFor(request);
     const {orderId}=parse(orderParams,request.params);
     const body=parse(z.object({
-      method:z.enum(['CASH','WALLET']),
+      method:z.enum(['CASH','WALLET','WECHAT','ALIPAY']),
       expectedShiftId:id,
       expectedVersion:version,
       tenderedMinor:money.optional(),
       expectedWalletVersion:version.optional(),
+      labOutcome:z.enum(['SUCCESS','FAIL']).default('SUCCESS'),
     }),request.body);
     if(body.method==='CASH' && body.tenderedMinor===undefined) {
       throw new BusinessError(422,'INVALID_INPUT','现金收款须填写实交金额');
     }
+    const op = body.method==='CASH' ? 'cash-payment'
+      : body.method==='WALLET' ? 'wallet-payment'
+      : 'channel-payment';
     const initial=await ownedOrder(pool,actor,orderId);
-    return mutate(request,reply,actor,body.method==='CASH'?'cash-payment':'wallet-payment',{orderId,...body},async client => {
+    return mutate(request,reply,actor,op,{orderId,...body},async client => {
       if(initial.shift_id!==body.expectedShiftId) throw new BusinessError(409,'SHIFT_MISMATCH','原订单的收款班次已变化');
       await openShift(client,actor,initial.shift_id);
       const order=await ownedOrder(client,actor,orderId,true);
@@ -194,13 +198,14 @@ export function orderRoutes(api: FastifyInstance) {
       let tendered=payable;
       let changeMinor='0';
       let walletId: string | null = null;
+      let channelRef: string | null = null;
       if(body.method==='CASH') {
         tendered=BigInt(body.tenderedMinor!);
         if(tendered<payable) throw new BusinessError(422,'INSUFFICIENT_TENDER','实交金额不足',{
           payableMinor:payable.toString(), shortageMinor:(payable-tendered).toString(),
         });
         changeMinor=(tendered-payable).toString();
-      } else {
+      } else if(body.method==='WALLET') {
         if(!order.member_id) throw new BusinessError(422,'MEMBER_REQUIRED','钱包收款须先关联会员');
         const {rows:[wallet]}=await client.query(
           `SELECT w.id,w.balance_minor,w.reserved_minor,w.version,w.status,w.opening_status,a.can_spend
@@ -221,6 +226,13 @@ export function orderRoutes(api: FastifyInstance) {
           payableMinor:payable.toString(), availableMinor:available.toString(),
         });
         walletId=wallet.id;
+      } else {
+        // First-store lab channel: no live WeChat/Alipay credentials; success/fail is explicit.
+        if(body.labOutcome==='FAIL') {
+          throw new BusinessError(409,'CHANNEL_PAYMENT_FAILED',
+            (body.method==='WECHAT'?'微信':'支付宝')+'收款未成功，请改用现金或重试扫码');
+        }
+        channelRef = `${body.method}-LAB-${order.number}-${order.version}`;
       }
       const stock=await lockStock(client,orderId);
       if(!stock.length || stock.some(line=>line.reserve_status!=='HELD')) {
@@ -252,9 +264,9 @@ export function orderRoutes(api: FastifyInstance) {
         );
       }
       await client.query(
-        `INSERT INTO payments(id,order_id,shift_id,staff_id,tendered_minor,received_minor,change_minor,method,wallet_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-        [paymentId,orderId,order.shift_id,actor.staffId,tendered.toString(),payable.toString(),changeMinor,body.method,walletId],
+        `INSERT INTO payments(id,order_id,shift_id,staff_id,tendered_minor,received_minor,change_minor,method,wallet_id,channel_ref)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [paymentId,orderId,order.shift_id,actor.staffId,tendered.toString(),payable.toString(),changeMinor,body.method,walletId,channelRef],
       );
       await client.query("UPDATE orders SET status='COMPLETED',version=version+1 WHERE id=$1",[orderId]);
       const detail=await orderDetail(client,actor.storeId,orderId);
@@ -309,6 +321,7 @@ export function orderRoutes(api: FastifyInstance) {
     const {paymentId}=parse(z.object({paymentId:id}),request.params);
     const {rows:[payment]}=await pool.query(
       `SELECT p.id AS "paymentId",p.order_id AS "orderId",p.method,p.wallet_id AS "walletId",
+              p.channel_ref AS "channelRef",
               p.tendered_minor AS "tenderedMinor", p.received_minor AS "receivedMinor",
               p.change_minor AS "changeMinor",p.shift_id AS "saleShiftId", p.confirmed_at AS "confirmedAt"
        FROM payments p JOIN orders o ON o.id=p.order_id WHERE p.id=$1 AND o.store_id=$2`,[paymentId,actor.storeId],
