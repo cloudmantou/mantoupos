@@ -59,6 +59,8 @@ export type Order = OrderSummary & {
   tenderedMinor: string | null;
   changeMinor: string | null;
   paymentId: string | null;
+  paymentMethod: 'CASH' | 'WALLET' | null;
+  walletId: string | null;
   receiptSnapshotId: string | null;
   refundedMinor: string;
   refundReservedMinor: string;
@@ -83,6 +85,7 @@ export type WalletView = MemberHit & {
   reservedMinor: string;
   availableMinor: string;
   walletStatus: string;
+  version: number;
   canSpend: boolean;
   snapshotBalanceMinor: string;
   ledgerNetMinor: string;

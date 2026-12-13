@@ -24,7 +24,8 @@ export async function orderDetail(client: Reader, storeId: string, orderId: stri
   // A single statement keeps the returned status, lines, and payment on one read snapshot.
   const { rows: [row] } = await client.query(
     `SELECT o.*,
-      p.id AS payment_id, p.tendered_minor, p.received_minor, p.change_minor,
+      p.id AS payment_id, p.method AS payment_method, p.wallet_id AS payment_wallet_id,
+      p.tendered_minor, p.received_minor, p.change_minor,
       rs.id AS receipt_id, m.display_name AS member_name,
       COALESCE((SELECT sum(rp.amount_minor) FROM refunds r JOIN refund_payments rp ON rp.refund_id=r.id
         WHERE r.order_id=o.id AND r.status='COMPLETED'),0)::text AS refunded_minor,
@@ -57,6 +58,8 @@ export async function orderDetail(client: Reader, storeId: string, orderId: stri
     payableMinor: row.payable_minor as string, receivedMinor: received as string,
     remainingMinor: (BigInt(row.payable_minor) - BigInt(received)).toString(),
     paymentId: row.payment_id as string | null,
+    paymentMethod: (row.payment_method as string | null) ?? null,
+    walletId: row.payment_wallet_id as string | null,
     tenderedMinor: row.tendered_minor as string | null, changeMinor: row.change_minor as string | null,
     receiptSnapshotId: row.receipt_id as string | null,
     refundedMinor: row.refunded_minor as string, refundReservedMinor: row.refund_reserved_minor as string,

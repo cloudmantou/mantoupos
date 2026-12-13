@@ -21,7 +21,7 @@ export async function lockShifts(client: PoolClient, storeId: string, ids: (stri
 export async function shiftSummary(client: Reader, actor: Actor, shiftId: string) {
   const { rows: [row] } = await client.query(
     `SELECT sh.id,sh.register_id,sh.business_date::text AS business_date,sh.opening_cash,
-            (SELECT COALESCE(sum(received_minor),0)::text FROM payments WHERE shift_id=sh.id) AS received,
+            (SELECT COALESCE(sum(received_minor),0)::text FROM payments WHERE shift_id=sh.id AND method='CASH') AS received,
             (SELECT COALESCE(sum(amount_minor),0)::text FROM refund_cash_disbursements WHERE payout_shift_id=sh.id) AS refunded,
             COALESCE((
               SELECT jsonb_agg(jsonb_build_object('orderId',o.id,'version',o.version) ORDER BY o.id)

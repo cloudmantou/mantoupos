@@ -121,9 +121,29 @@ export function refundRoutes(api: FastifyInstance) {
       if (body.action === 'APPROVE' || body.action === 'REJECT') {
         if (refund.status !== 'PENDING_APPROVAL') throw conflict('REFUND_STATUS_CONFLICT', '只有待审批退款可审批');
         if (body.assignedRegisterId || body.assignedShiftId) throw conflict('ASSIGNMENT_INVALID', '请批准后单独分派');
-        await client.query('UPDATE refunds SET status=$2,version=version+1 WHERE id=$1',
-          [refundId, body.action === 'APPROVE' ? 'PENDING_CASH_DISBURSEMENT' : 'REJECTED']);
+        if (body.action === 'REJECT') {
+          await client.query("UPDATE refunds SET status='REJECTED',version=version+1 WHERE id=$1", [refundId]);
+        } else if (refund.original_payment_method === 'WALLET') {
+          if (!refund.original_wallet_id) throw conflict('WALLET_REFUND_MISSING', '原钱包付款缺少钱包引用');
+          const { rows: [credited] } = await client.query(
+            `UPDATE member_wallets SET balance_minor=balance_minor+$2, version=version+1
+              WHERE id=$1 RETURNING balance_minor`,
+            [refund.original_wallet_id, refund.amount_minor],
+          );
+          if (!credited) throw conflict('WALLET_REFUND_FAILED', '钱包退回失败');
+          await client.query(
+            `INSERT INTO wallet_entries(id,wallet_id,store_id,kind,amount_minor,balance_after_minor,source_ref)
+             VALUES ($1,$2,$3,'REFUND',$4,$5,$6)`,
+            [randomUUID(), refund.original_wallet_id, actor.storeId, refund.amount_minor, credited.balance_minor, refundId],
+          );
+          await client.query("UPDATE refunds SET status='COMPLETED',version=version+1 WHERE id=$1", [refundId]);
+        } else {
+          await client.query("UPDATE refunds SET status='PENDING_CASH_DISBURSEMENT',version=version+1 WHERE id=$1", [refundId]);
+        }
       } else {
+        if (refund.original_payment_method === 'WALLET') {
+          throw conflict('WALLET_REFUND_NO_CASH', '钱包退款无需现金分派');
+        }
         if (refund.status !== 'PENDING_CASH_DISBURSEMENT') throw conflict('REFUND_STATUS_CONFLICT', '只有待付现退款可分派');
         if (refund.assigned_shift_id && (body.action === 'UNASSIGN_CASH' || refund.assigned_shift_id !== body.assignedShiftId)
             && body.cashNotDelivered !== true) {
@@ -209,7 +229,7 @@ export function refundRoutes(api: FastifyInstance) {
     const units = milli(body.receivedQty);
     return mutate(request, reply, actor, 'return-receipt', {...body,receivedQty:units.toString(),refundId}, async client => {
       const refund = await lockRefund(client, actor, refundId);
-      if (refund.status !== 'COMPLETED') throw conflict('REFUND_NOT_DISBURSED', '付现确认后才可签收回库');
+      if (refund.status !== 'COMPLETED') throw conflict('REFUND_NOT_DISBURSED', '退款完成后才可签收回库');
       const { rows:[line] } = await client.query(
         `SELECT l.quantity,ol.id AS order_line_id,ol.pool_id,ol.sku_id,
           COALESCE((SELECT sum(quantity) FROM return_receipts WHERE refund_line_id=l.id),0)::text AS received

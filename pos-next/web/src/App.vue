@@ -7,10 +7,16 @@ import RefundPanel from './RefundPanel.vue';
 import ShiftPanel from './ShiftPanel.vue';
 import AdminPanel from './AdminPanel.vue';
 
-type CashAttempt = {
+type PaymentAttempt = {
   orderId: string;
   key: string;
-  body: { method: 'CASH'; expectedShiftId: string; expectedVersion: number; tenderedMinor: string };
+  body: {
+    method: 'CASH' | 'WALLET';
+    expectedShiftId: string;
+    expectedVersion: number;
+    tenderedMinor?: string;
+    expectedWalletVersion?: number;
+  };
 };
 
 const storePath = '/stores/STORE-01';
@@ -24,7 +30,7 @@ const order = ref<Order | null>(null);
 const query = ref('');
 const results = ref<CatalogResult>({ match: 'NONE', items: [] });
 const tender = ref('');
-const pending = ref<CashAttempt | null>(null);
+const pending = ref<PaymentAttempt | null>(null);
 const active = ref(false);
 const loading = ref(true);
 const error = ref('');
@@ -66,11 +72,17 @@ function showOrder(detail: Order | null) {
   else localStorage.removeItem(storageKey('order'));
 }
 
-function rememberPayment(attempt: CashAttempt | null) {
+function rememberPayment(attempt: PaymentAttempt | null) {
   if (attempt) localStorage.setItem(storageKey('payment'), JSON.stringify(attempt));
   else localStorage.removeItem(storageKey('payment'));
   pending.value = attempt;
 }
+
+const canPayWallet = computed(() => Boolean(
+  order.value?.memberId && wallet.value?.canSpend && wallet.value.openingStatus === 'APPROVED'
+    && wallet.value.walletStatus === 'ACTIVE'
+    && BigInt(wallet.value.availableMinor) >= BigInt(payable.value),
+));
 
 async function act(operation: () => Promise<void>) {
   if (active.value) return;
@@ -245,16 +257,23 @@ function cancel() {
 async function checkOrder(orderId: string) {
   const detail = await api<Order>('/orders/' + orderId);
   showOrder(detail);
+  if (detail.memberId) {
+    wallet.value = await api<WalletView>(storePath + '/members/' + detail.memberId + '/wallet');
+    walletEntries.value = (await api<{ items: WalletEntry[] }>('/wallets/' + wallet.value.walletId + '/entries')).items;
+  } else {
+    wallet.value = null;
+    walletEntries.value = [];
+  }
   if (detail.orderStatus === 'COMPLETED' && pending.value?.orderId === orderId) rememberPayment(null);
 }
 
-async function sendPayment(attempt: CashAttempt) {
+async function sendPayment(attempt: PaymentAttempt) {
   let detail: Order;
   try {
     detail = await api<Order>('/orders/' + attempt.orderId + '/payments', 'POST', attempt.body, attempt.key);
   } catch (reason) {
     if (reason instanceof ApiError && reason.status < 500) {
-      if (reason.code === 'INSUFFICIENT_TENDER') rememberPayment(null);
+      if (reason.code === 'INSUFFICIENT_TENDER' || reason.code === 'INSUFFICIENT_WALLET') rememberPayment(null);
       else await checkOrder(attempt.orderId);
       if (reason.code === 'ORDER_ALREADY_PAID' && order.value?.orderStatus === 'COMPLETED') {
         await refreshContext();
@@ -263,11 +282,17 @@ async function sendPayment(attempt: CashAttempt) {
       }
       throw reason;
     }
-    error.value = '收款结果待确认。请查询原单或重试原请求，避免再次收现金。';
+    error.value = attempt.body.method === 'WALLET'
+      ? '钱包收款结果待确认。请查询原单或重试原请求，避免重复扣款。'
+      : '收款结果待确认。请查询原单或重试原请求，避免再次收现金。';
     return;
   }
   showOrder(detail);
   rememberPayment(null);
+  if (detail.memberId) {
+    wallet.value = await api<WalletView>(storePath + '/members/' + detail.memberId + '/wallet');
+    walletEntries.value = (await api<{ items: WalletEntry[] }>('/wallets/' + wallet.value.walletId + '/entries')).items;
+  }
   await refreshContext();
   await search();
 }
@@ -281,9 +306,31 @@ function pay() {
       error.value = '请输入有效的实交金额';
       return;
     }
-    const attempt: CashAttempt = {
+    const attempt: PaymentAttempt = {
       orderId: current.orderId, key: crypto.randomUUID(),
       body: { method: 'CASH', expectedShiftId: current.saleShiftId, expectedVersion: current.version, tenderedMinor },
+    };
+    rememberPayment(attempt);
+    await sendPayment(attempt);
+  });
+}
+
+function payWallet() {
+  return act(async () => {
+    const current = order.value;
+    if (!current || !ownsOrder.value || current.orderStatus !== 'PENDING_PAYMENT' || pending.value || !wallet.value) return;
+    if (!canPayWallet.value) {
+      error.value = '当前会员钱包不可扣款或余额不足';
+      return;
+    }
+    const attempt: PaymentAttempt = {
+      orderId: current.orderId, key: crypto.randomUUID(),
+      body: {
+        method: 'WALLET',
+        expectedShiftId: current.saleShiftId,
+        expectedVersion: current.version,
+        expectedWalletVersion: wallet.value.version,
+      },
     };
     rememberPayment(attempt);
     await sendPayment(attempt);
@@ -529,7 +576,7 @@ function refreshOperationData() {
                 <strong>{{ item.displayName }}</strong><span>{{ item.memberNo }}</span><b>{{ formatMoney(item.balanceMinor) }}</b>
               </button>
               <p v-if="order?.memberName" class="muted">当前会员 {{ order.memberName }}</p>
-              <p v-if="wallet" class="muted">账面 {{ formatMoney(wallet.balanceMinor) }} · 可用 {{ formatMoney(wallet.availableMinor) }} · 期初 {{ wallet.openingStatus }}{{ wallet.canSpend ? '' : ' · 本店暂不扣钱包' }}</p>
+              <p v-if="wallet" class="muted">账面 {{ formatMoney(wallet.balanceMinor) }} · 可用 {{ formatMoney(wallet.availableMinor) }} · 期初 {{ wallet.openingStatus }}{{ wallet.canSpend ? ' · 本店可扣钱包' : ' · 本店暂不扣钱包' }}</p>
               <p v-if="wallet && wallet.differenceMinor !== '0'" class="muted">期初差额 {{ formatMoney(wallet.differenceMinor) }}（账面 {{ formatMoney(wallet.snapshotBalanceMinor) }} / 流水净额 {{ formatMoney(wallet.ledgerNetMinor) }}）</p>
               <div v-if="walletEntries.length" class="wallet-entries">
                 <small>钱包流水</small>
@@ -542,8 +589,8 @@ function refreshOperationData() {
             <div class="total"><strong>应收</strong><b data-testid="payable">{{ formatMoney(payable) }}</b></div>
 
             <template v-if="order?.orderStatus === 'COMPLETED'">
-              <div class="amount-row"><span>实交现金</span><b>{{ formatMoney(order.tenderedMinor) }}</b></div>
-              <div class="amount-row"><span>找零</span><b>{{ formatMoney(order.changeMinor) }}</b></div>
+              <div class="amount-row"><span>{{ order.paymentMethod === 'WALLET' ? '钱包实扣' : '实交现金' }}</span><b>{{ formatMoney(order.tenderedMinor) }}</b></div>
+              <div v-if="order.paymentMethod !== 'WALLET'" class="amount-row"><span>找零</span><b>{{ formatMoney(order.changeMinor) }}</b></div>
               <div class="receipt"><span>付款流水</span><code data-testid="payment-id">{{ order.paymentId }}</code></div>
               <div class="cash-actions">
                 <button :disabled="active" @click="operationPanel = 'receipt'">销售小票</button>
@@ -572,6 +619,8 @@ function refreshOperationData() {
               <label class="amount-row">实交金额（元） <input ref="tenderInput" v-model="tender" inputmode="decimal" placeholder="0.00" required @input="error = ''"></label>
               <div class="amount-row change"><span>找零</span><b>{{ formatMoney(change) }}</b></div>
               <button class="primary full" :disabled="active">确认现金收款</button>
+              <button v-if="canPayWallet" type="button" class="full" :disabled="active" @click="payWallet">钱包全额支付</button>
+              <p v-else-if="order.memberId && wallet && !wallet.canSpend" class="muted">本店未开放该会员钱包扣款</p>
             </form>
             <button v-else class="primary full" :disabled="!canEdit || !order?.lines.length" @click="checkout">锁定库存</button>
             <button v-if="canEdit && order?.orderStatus === 'DRAFT' && order.lines.length" class="full" :disabled="active" @click="holdCurrent">挂单</button>

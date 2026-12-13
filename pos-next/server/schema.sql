@@ -103,6 +103,9 @@ CREATE TABLE IF NOT EXISTS payments (
     CHECK (tendered_minor = received_minor + change_minor)
 );
 CREATE INDEX IF NOT EXISTS payments_shift ON payments (shift_id);
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS method text NOT NULL DEFAULT 'CASH';
+ALTER TABLE payments DROP CONSTRAINT IF EXISTS payments_method_check;
+ALTER TABLE payments ADD CONSTRAINT payments_method_check CHECK (method IN ('CASH', 'WALLET'));
 CREATE TABLE IF NOT EXISTS receipt_snapshots (
     id text PRIMARY KEY,
     order_id text NOT NULL UNIQUE REFERENCES orders,
@@ -343,6 +346,7 @@ CREATE TABLE IF NOT EXISTS member_wallets (
     opening_status text NOT NULL CHECK (opening_status IN ('PENDING', 'APPROVED', 'BLOCKED')),
     version integer NOT NULL DEFAULT 1
 );
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS wallet_id text REFERENCES member_wallets;
 
 CREATE TABLE IF NOT EXISTS wallet_store_access (
     wallet_id text NOT NULL REFERENCES member_wallets,

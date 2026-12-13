@@ -64,7 +64,7 @@ export function registerRoutes(api: FastifyInstance) {
     const { rows: [context] } = await pool.query(
       `SELECT s.name AS "storeName",to_char(now() AT TIME ZONE s.zone,'YYYY-MM-DD') AS "businessDate",
               sh.id AS "shiftId",sh.business_date::text AS "shiftDate",sh.opening_cash AS "openingCashMinor",
-              COALESCE((SELECT sum(received_minor) FROM payments p WHERE p.shift_id=sh.id),0)::text AS "receivedMinor",
+              COALESCE((SELECT sum(received_minor) FROM payments p WHERE p.shift_id=sh.id AND p.method='CASH'),0)::text AS "receivedMinor",
               COALESCE((SELECT sum(amount_minor) FROM refund_cash_disbursements d WHERE d.payout_shift_id=sh.id),0)::text AS "refundedMinor",
               (SELECT id FROM shifts WHERE store_id=s.id AND register_id=$2 AND closed_at IS NOT NULL
                 ORDER BY closed_at DESC,id LIMIT 1) AS "lastClosedShiftId",
@@ -81,7 +81,8 @@ export function registerRoutes(api: FastifyInstance) {
       expectedCashMinor: (BigInt(context.openingCashMinor) + BigInt(context.receivedMinor) - BigInt(context.refundedMinor)).toString(),
     } : null;
     return { ...actor, storeName: context.storeName, businessDate: context.businessDate, shift,
-      lastClosedShiftId:context.lastClosedShiftId, payoutShifts:context.payoutShifts ?? [], paymentMethods: ['CASH'] };
+      lastClosedShiftId:context.lastClosedShiftId, payoutShifts:context.payoutShifts ?? [],
+      paymentMethods: ['CASH', 'WALLET'] };
   });
 
   api.post('/stores/:storeId/shifts', async (request, reply) => {

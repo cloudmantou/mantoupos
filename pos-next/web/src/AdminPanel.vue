@@ -11,7 +11,7 @@ type Product = {
 };
 type Staff = { staffId: string; name: string; role: string; registerId: string | null };
 type Report = {
-  businessDate: string; cashReceivedMinor: string; cashRefundedMinor: string; netCashMinor: string; paidOrderCount: number;
+  businessDate: string; cashReceivedMinor: string; walletReceivedMinor?: string; cashRefundedMinor: string; netCashMinor: string; paidOrderCount: number;
   pendingRefunds: { refundId: string; orderNo: string; amountMinor: string }[];
   shifts: { shiftId: string; registerId: string; open: boolean; expectedCashMinor: string; cashReceivedMinor: string; cashRefundedMinor: string }[];
 };
@@ -282,6 +282,7 @@ function reviewException(item: ExceptionItem) {
       </form>
       <p class="muted">营业日 {{ report.businessDate }}</p>
       <div class="ledger-line"><span>现金实收</span><b>{{ formatMoney(report.cashReceivedMinor) }}</b></div>
+      <div class="ledger-line"><span>钱包实收</span><b>{{ formatMoney(report.walletReceivedMinor ?? '0') }}</b></div>
       <div class="ledger-line"><span>已付现退款</span><b>{{ formatMoney(report.cashRefundedMinor) }}</b></div>
       <div class="ledger-line"><span>净现金</span><b>{{ formatMoney(report.netCashMinor) }}</b></div>
       <div class="ledger-line"><span>已收款订单</span><b>{{ report.paidOrderCount }}</b></div>

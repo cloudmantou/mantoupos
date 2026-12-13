@@ -170,9 +170,18 @@ export function orderRoutes(api: FastifyInstance) {
   api.post('/orders/:orderId/payments', async (request,reply) => {
     const actor=await actorFor(request);
     const {orderId}=parse(orderParams,request.params);
-    const body=parse(z.object({method:z.literal('CASH'),expectedShiftId:id,expectedVersion:version,tenderedMinor:money}),request.body);
+    const body=parse(z.object({
+      method:z.enum(['CASH','WALLET']),
+      expectedShiftId:id,
+      expectedVersion:version,
+      tenderedMinor:money.optional(),
+      expectedWalletVersion:version.optional(),
+    }),request.body);
+    if(body.method==='CASH' && body.tenderedMinor===undefined) {
+      throw new BusinessError(422,'INVALID_INPUT','现金收款须填写实交金额');
+    }
     const initial=await ownedOrder(pool,actor,orderId);
-    return mutate(request,reply,actor,'cash-payment',{orderId,...body},async client => {
+    return mutate(request,reply,actor,body.method==='CASH'?'cash-payment':'wallet-payment',{orderId,...body},async client => {
       if(initial.shift_id!==body.expectedShiftId) throw new BusinessError(409,'SHIFT_MISMATCH','原订单的收款班次已变化');
       await openShift(client,actor,initial.shift_id);
       const order=await ownedOrder(client,actor,orderId,true);
@@ -182,10 +191,37 @@ export function orderRoutes(api: FastifyInstance) {
       }
       checkVersion(order,body.expectedVersion,'PENDING_PAYMENT');
       const payable=BigInt(order.payable_minor);
-      const tendered=BigInt(body.tenderedMinor);
-      if(tendered<payable) throw new BusinessError(422,'INSUFFICIENT_TENDER','实交金额不足',{
-        payableMinor:payable.toString(), shortageMinor:(payable-tendered).toString(),
-      });
+      let tendered=payable;
+      let changeMinor='0';
+      let walletId: string | null = null;
+      if(body.method==='CASH') {
+        tendered=BigInt(body.tenderedMinor!);
+        if(tendered<payable) throw new BusinessError(422,'INSUFFICIENT_TENDER','实交金额不足',{
+          payableMinor:payable.toString(), shortageMinor:(payable-tendered).toString(),
+        });
+        changeMinor=(tendered-payable).toString();
+      } else {
+        if(!order.member_id) throw new BusinessError(422,'MEMBER_REQUIRED','钱包收款须先关联会员');
+        const {rows:[wallet]}=await client.query(
+          `SELECT w.id,w.balance_minor,w.reserved_minor,w.version,w.status,w.opening_status,a.can_spend
+             FROM member_wallets w
+             JOIN wallet_store_access a ON a.wallet_id=w.id AND a.store_id=$1
+            WHERE w.member_id=$2 FOR UPDATE OF w`,
+          [actor.storeId,order.member_id],
+        );
+        if(!wallet) throw new BusinessError(422,'WALLET_UNAVAILABLE','本店无权使用该会员钱包');
+        if(wallet.status!=='ACTIVE' || wallet.opening_status!=='APPROVED' || !wallet.can_spend) {
+          throw new BusinessError(409,'WALLET_SPEND_BLOCKED','钱包未核准或本店未开放扣款');
+        }
+        if(body.expectedWalletVersion !== undefined && wallet.version !== body.expectedWalletVersion) {
+          throw new BusinessError(409,'WALLET_VERSION_CONFLICT','钱包余额已变化，请重新查询');
+        }
+        const available=BigInt(wallet.balance_minor)-BigInt(wallet.reserved_minor);
+        if(available<payable) throw new BusinessError(422,'INSUFFICIENT_WALLET','钱包可用余额不足',{
+          payableMinor:payable.toString(), availableMinor:available.toString(),
+        });
+        walletId=wallet.id;
+      }
       const stock=await lockStock(client,orderId);
       if(!stock.length || stock.some(line=>line.reserve_status!=='HELD')) {
         throw new BusinessError(409,'RESERVATION_INVALID','库存预留无效，请核对订单');
@@ -199,9 +235,27 @@ export function orderRoutes(api: FastifyInstance) {
       }
       const paymentId=randomUUID();
       const receiptSnapshotId=randomUUID();
-      const changeMinor=(tendered-payable).toString();
-      await client.query('INSERT INTO payments(id,order_id,shift_id,staff_id,tendered_minor,received_minor,change_minor) VALUES ($1,$2,$3,$4,$5,$6,$7)',
-        [paymentId,orderId,order.shift_id,actor.staffId,body.tenderedMinor,payable.toString(),changeMinor]);
+      if(walletId) {
+        const {rows:[spent]}=await client.query(
+          `UPDATE member_wallets
+              SET balance_minor=balance_minor-$2, version=version+1
+            WHERE id=$1 AND status='ACTIVE' AND opening_status='APPROVED'
+              AND balance_minor-reserved_minor>=$2
+            RETURNING balance_minor`,
+          [walletId,payable.toString()],
+        );
+        if(!spent) throw new BusinessError(409,'WALLET_SPEND_FAILED','钱包扣款失败，请重新查询余额');
+        await client.query(
+          `INSERT INTO wallet_entries(id,wallet_id,store_id,kind,amount_minor,balance_after_minor,source_ref)
+           VALUES ($1,$2,$3,'SPEND',$4,$5,$6)`,
+          [randomUUID(),walletId,actor.storeId,(-payable).toString(),spent.balance_minor,paymentId],
+        );
+      }
+      await client.query(
+        `INSERT INTO payments(id,order_id,shift_id,staff_id,tendered_minor,received_minor,change_minor,method,wallet_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [paymentId,orderId,order.shift_id,actor.staffId,tendered.toString(),payable.toString(),changeMinor,body.method,walletId],
+      );
       await client.query("UPDATE orders SET status='COMPLETED',version=version+1 WHERE id=$1",[orderId]);
       const detail=await orderDetail(client,actor.storeId,orderId);
       await client.query('INSERT INTO receipt_snapshots VALUES ($1,$2,$3)',
@@ -254,12 +308,12 @@ export function orderRoutes(api: FastifyInstance) {
     const actor=await actorFor(request);
     const {paymentId}=parse(z.object({paymentId:id}),request.params);
     const {rows:[payment]}=await pool.query(
-      `SELECT p.id AS "paymentId",p.order_id AS "orderId",p.tendered_minor AS "tenderedMinor",
-              p.received_minor AS "receivedMinor",p.change_minor AS "changeMinor",p.shift_id AS "saleShiftId",
-              p.confirmed_at AS "confirmedAt"
+      `SELECT p.id AS "paymentId",p.order_id AS "orderId",p.method,p.wallet_id AS "walletId",
+              p.tendered_minor AS "tenderedMinor", p.received_minor AS "receivedMinor",
+              p.change_minor AS "changeMinor",p.shift_id AS "saleShiftId", p.confirmed_at AS "confirmedAt"
        FROM payments p JOIN orders o ON o.id=p.order_id WHERE p.id=$1 AND o.store_id=$2`,[paymentId,actor.storeId],
     );
     if(!payment) throw new BusinessError(404,'PAYMENT_NOT_FOUND','未找到付款记录');
-    return {...payment,method:'CASH',paymentStatus:'CONFIRMED'};
+    return {...payment,paymentStatus:'CONFIRMED'};
   });
 }

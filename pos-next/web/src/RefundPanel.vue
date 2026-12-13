@@ -16,9 +16,11 @@ const emit = defineEmits<{ close: []; refresh: [] }>();
 const { busy, error, run } = useOperation();
 const orderPath = '/orders/' + props.order.orderId;
 const labels: Record<RefundStatus, string> = {
-  PENDING_APPROVAL:'待审批', REJECTED:'已拒绝', PENDING_CASH_DISBURSEMENT:'待付现', COMPLETED:'已付现',
+  PENDING_APPROVAL:'待审批', REJECTED:'已拒绝', PENDING_CASH_DISBURSEMENT:'待付现', COMPLETED:'已完成',
 };
 const refund = ref<Refund | null>(null);
+const walletSettlement = computed(() => refund.value?.settlement === 'WALLET' || refund.value?.originalPaymentMethod === 'WALLET'
+  || props.order.paymentMethod === 'WALLET');
 const selection = ref('');
 const applyQty = ref('1');
 const applyReason = ref('');
@@ -33,8 +35,13 @@ const receiptRef = ref('');
 const disposition = ref<'SELLABLE' | 'DAMAGED'>('SELLABLE');
 const returnNote = ref('');
 const lastReturn = ref<ReturnResult | null>(null);
-const confirmedLabel = computed(() => refund.value?.refundStatus === 'PENDING_CASH_DISBURSEMENT' && !refund.value.assignedShiftId
-  ? '待付现 · 未分派' : labels[refund.value?.refundStatus ?? 'PENDING_APPROVAL']);
+const confirmedLabel = computed(() => {
+  if (!refund.value) return labels.PENDING_APPROVAL;
+  if (walletSettlement.value && refund.value.refundStatus === 'COMPLETED') return '已退回钱包';
+  if (refund.value.refundStatus === 'COMPLETED' && refund.value.cashDisbursementId) return '已付现';
+  if (refund.value.refundStatus === 'PENDING_CASH_DISBURSEMENT' && !refund.value.assignedShiftId) return '待付现 · 未分派';
+  return labels[refund.value.refundStatus];
+});
 const payoutOwner = computed(() => refund.value?.assignedRegisterId === props.register.registerId);
 const payoutShiftOpen = computed(() => payoutOwner.value && refund.value?.assignedShiftId === props.register.shift?.shiftId);
 const currentReceiveLine = computed(() => refund.value?.lines.find(line => line.refundLineId === receiveLine.value));
@@ -216,10 +223,12 @@ function receive() {
             ['PENDING_APPROVAL','PENDING_CASH_DISBURSEMENT'].includes(refund.refundStatus)" class="operation-fields section-rule">
           <label>操作原因 <input v-model="actionReason" required></label>
           <div v-if="refund.refundStatus === 'PENDING_APPROVAL'" class="action-group">
-            <button class="primary" :disabled="busy || !actionReason.trim()" @click="decision('APPROVE')">批准退款</button>
+            <button class="primary" :disabled="busy || !actionReason.trim()" @click="decision('APPROVE')">
+              {{ walletSettlement ? '批准并退回钱包' : '批准退款' }}
+            </button>
             <button :disabled="busy || !actionReason.trim()" @click="decision('REJECT')">拒绝退款</button>
           </div>
-          <template v-else>
+          <template v-else-if="!walletSettlement">
             <label>目标付现班次
               <select v-model="assignment">
                 <option value="">选择开放班次</option>
@@ -245,12 +254,13 @@ function receive() {
             <button class="primary" :disabled="busy" @click="reconcile(true)">重试原付现确认</button>
           </div>
         </div>
-        <div v-else-if="refund.refundStatus === 'PENDING_CASH_DISBURSEMENT' && payoutShiftOpen" class="operation-fields section-rule">
+        <div v-else-if="!walletSettlement && refund.refundStatus === 'PENDING_CASH_DISBURSEMENT' && payoutShiftOpen" class="operation-fields section-rule">
           <label class="check-option"><input v-model="gaveCash" type="checkbox"> 已向顾客交付 {{ formatMoney(refund.amountMinor) }} 现金</label>
           <button class="primary" :disabled="busy || !gaveCash" @click="payout">确认现金付现</button>
         </div>
-        <template v-if="refund.cashDisbursementId">
-          <small>付现流水 {{ refund.cashDisbursementId }} · 营业日 {{ refund.businessDate }}</small>
+        <template v-if="refund.refundStatus === 'COMPLETED'">
+          <small v-if="refund.cashDisbursementId">付现流水 {{ refund.cashDisbursementId }} · 营业日 {{ refund.businessDate }}</small>
+          <small v-else-if="walletSettlement">退款已退回会员钱包</small>
           <form v-if="currentReceiveLine" class="operation-fields section-rule" @submit.prevent="receive">
             <h3>退货签收</h3>
             <label>退款商品行

@@ -83,7 +83,13 @@ try {
       "('WALLET-02','MEMBER-02','MERCHANT-01','CNY','BLOCKED',12000,0,'BLOCKED',1) ON CONFLICT DO NOTHING",
     );
     await client.query(
-      "INSERT INTO wallet_store_access VALUES ('WALLET-01','STORE-01',true,false),('WALLET-02','STORE-01',true,false) ON CONFLICT DO NOTHING",
+      "INSERT INTO wallet_store_access VALUES ('WALLET-01','STORE-01',true,true),('WALLET-02','STORE-01',true,false) ON CONFLICT DO NOTHING",
+    );
+    await client.query(
+      "UPDATE wallet_store_access SET can_spend=true WHERE wallet_id='WALLET-01' AND store_id='STORE-01'",
+    );
+    await client.query(
+      "UPDATE wallet_store_access SET can_spend=false WHERE wallet_id='WALLET-02' AND store_id='STORE-01'",
     );
     await client.query(
       "INSERT INTO wallet_opening_reviews VALUES " +

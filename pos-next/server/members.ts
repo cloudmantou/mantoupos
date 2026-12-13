@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { pool } from './db.js';
 import { actorFor } from './register.js';
-import { BusinessError, checkStore, id, parse } from './http.js';
+import { BusinessError, checkStore, id, mutate, parse, reasonText, requireSupervisor } from './http.js';
 
 async function walletForStore(storeId: string, memberId: string) {
   const { rows: [row] } = await pool.query(
@@ -10,7 +10,7 @@ async function walletForStore(storeId: string, memberId: string) {
             m.mobile_masked AS "mobileMasked", m.status AS "memberStatus",
             w.id AS "walletId", w.balance_minor::text AS "balanceMinor", w.reserved_minor::text AS "reservedMinor",
             (w.balance_minor-w.reserved_minor)::text AS "availableMinor", w.opening_status AS "openingStatus",
-            w.status AS "walletStatus", a.can_view AS "canView", a.can_spend AS "canSpend",
+            w.status AS "walletStatus", w.version, a.can_view AS "canView", a.can_spend AS "canSpend",
             r.snapshot_balance_minor::text AS "snapshotBalanceMinor", r.ledger_net_minor::text AS "ledgerNetMinor",
             r.difference_minor::text AS "differenceMinor", r.note AS "openingNote"
        FROM members m
@@ -49,6 +49,36 @@ export function memberRoutes(api: FastifyInstance) {
     const { storeId, memberId } = parse(z.object({ storeId: id, memberId: id }), request.params);
     checkStore(actor, storeId);
     return walletForStore(storeId, memberId);
+  });
+
+  api.put('/stores/:storeId/wallets/:walletId/access', async (request, reply) => {
+    const actor = await actorFor(request);
+    requireSupervisor(actor);
+    const { storeId, walletId } = parse(z.object({ storeId: id, walletId: id }), request.params);
+    checkStore(actor, storeId);
+    const body = parse(z.object({
+      canSpend: z.boolean(),
+      reason: reasonText,
+    }), request.body);
+    return mutate(request, reply, actor, 'wallet-access', { storeId, walletId, ...body }, async client => {
+      const { rows: [wallet] } = await client.query(
+        `SELECT w.id, w.opening_status, w.status FROM member_wallets w
+          JOIN wallet_store_access a ON a.wallet_id=w.id AND a.store_id=$1
+         WHERE w.id=$2 FOR UPDATE OF w`,
+        [storeId, walletId],
+      );
+      if (!wallet) throw new BusinessError(404, 'WALLET_NOT_FOUND', '未找到本店可管理的钱包');
+      if (body.canSpend && (wallet.opening_status !== 'APPROVED' || wallet.status !== 'ACTIVE')) {
+        throw new BusinessError(409, 'WALLET_SPEND_BLOCKED', '仅已核准且正常的钱包可开放扣款');
+      }
+      const { rows: [saved] } = await client.query(
+        `UPDATE wallet_store_access SET can_spend=$3
+          WHERE wallet_id=$1 AND store_id=$2
+          RETURNING wallet_id AS "walletId", can_view AS "canView", can_spend AS "canSpend"`,
+        [walletId, storeId, body.canSpend],
+      );
+      return { ...saved, reason: body.reason };
+    });
   });
 
   api.get('/wallets/:walletId/entries', async request => {
