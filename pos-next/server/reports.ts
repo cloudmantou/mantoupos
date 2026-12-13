@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { pool } from './db.js';
 import { actorFor } from './register.js';
-import { BusinessError, checkStore, id, parse, requireSupervisor } from './http.js';
+import { BusinessError, checkStore, id, mutate, parse, requireSupervisor } from './http.js';
 
 export function reportRoutes(api: FastifyInstance) {
   api.get('/reports/daily-reconciliation', async request => {
@@ -76,6 +76,37 @@ export function reportRoutes(api: FastifyInstance) {
       [query.status ?? null],
     );
     return { items: rows };
+  });
+
+  api.post('/admin/legacy-exceptions/:exceptionId/review', async (request, reply) => {
+    const actor = await actorFor(request);
+    requireSupervisor(actor);
+    const { exceptionId } = parse(z.object({ exceptionId: id }), request.params);
+    const body = parse(z.object({
+      note: z.string().trim().min(1).max(200).optional(),
+    }), request.body ?? {});
+    return mutate(request, reply, actor, 'review-exception', { exceptionId, note: body.note ?? null }, async client => {
+      const { rows: [row] } = await client.query(
+        'SELECT id, status FROM legacy_exceptions WHERE id=$1 FOR UPDATE',
+        [exceptionId],
+      );
+      if (!row) throw new BusinessError(404, 'EXCEPTION_NOT_FOUND', '未找到差异记录');
+      if (row.status === 'REVIEWED') {
+        return { exceptionId, status: 'REVIEWED', alreadyReviewed: true };
+      }
+      await client.query(
+        `UPDATE legacy_exceptions
+            SET status='REVIEWED',
+                evidence = evidence || jsonb_build_object(
+                  'reviewedBy', $2::text,
+                  'reviewedAt', now(),
+                  'reviewNote', COALESCE($3::text, '')
+                )
+          WHERE id=$1`,
+        [exceptionId, actor.staffId, body.note ?? null],
+      );
+      return { exceptionId, status: 'REVIEWED', alreadyReviewed: false };
+    });
   });
 
   api.get('/stores/:storeId/dining-tables', async request => {

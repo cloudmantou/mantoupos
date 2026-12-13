@@ -84,6 +84,8 @@ main { max-width: 1536px; margin: auto; padding: 26px 32px 40px; }
 .history { max-width: 840px; margin: auto; }
 .history-row { display: grid; grid-template-columns: 1fr 1fr auto; align-items: center; width: 100%; text-align: left; margin-top: 10px; }
 .member-box { display: grid; gap: 8px; margin: 12px 0; }
+.wallet-entries { display: grid; gap: 4px; padding: 8px 0 0; border-top: 1px dashed #d0dbeb; }
+.wallet-entries small { font-weight: 700; color: #3d5674; }
 .admin-panel { display: grid; gap: 16px; }
 .admin-tabs { margin: 8px 0 4px; }
 .admin-product { border-top: 1px solid #d8e2ee; padding: 12px 0; display: grid; gap: 8px; }

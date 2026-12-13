@@ -90,6 +90,18 @@ export type WalletView = MemberHit & {
   openingNote: string | null;
 };
 
+export type WalletEntry = {
+  entryId: string;
+  kind: string;
+  amountMinor: string;
+  balanceAfterMinor: string | null;
+  storeId: string | null;
+  sourceRef: string | null;
+  occurredAt: string | null;
+  scope: 'CURRENT' | 'LEGACY';
+  status?: string;
+};
+
 export type RefundStatus = 'PENDING_APPROVAL' | 'REJECTED' | 'PENDING_CASH_DISBURSEMENT' | 'COMPLETED';
 
 export class ApiError extends Error {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { ApiError, api, cashMinor, formatMoney } from './api.js';
-import type { CatalogItem, CatalogResult, MemberHit, Order, OrderStatus, OrderSummary, RegisterContext, WalletView } from './api.js';
+import type { CatalogItem, CatalogResult, MemberHit, Order, OrderStatus, OrderSummary, RegisterContext, WalletEntry, WalletView } from './api.js';
 import ReceiptPanel from './ReceiptPanel.vue';
 import RefundPanel from './RefundPanel.vue';
 import ShiftPanel from './ShiftPanel.vue';
@@ -35,6 +35,7 @@ const heldOrders = ref<OrderSummary[]>([]);
 const memberQuery = ref('');
 const memberHits = ref<MemberHit[]>([]);
 const wallet = ref<WalletView | null>(null);
+const walletEntries = ref<WalletEntry[]>([]);
 const inspectedShiftId = ref('');
 const cancelVisible = ref(false);
 const cashNotTaken = ref(false);
@@ -310,6 +311,9 @@ function newOrder() {
   tender.value = '';
   error.value = '';
   cancelVisible.value = false;
+  wallet.value = null;
+  walletEntries.value = [];
+  memberHits.value = [];
   scanner.value?.focus();
 }
 
@@ -356,7 +360,7 @@ function resumeHeld(orderId: string) {
 function searchMembers() {
   return act(async () => {
     const q = memberQuery.value.trim();
-    if (!q) { memberHits.value = []; wallet.value = null; return; }
+    if (!q) { memberHits.value = []; wallet.value = null; walletEntries.value = []; return; }
     memberHits.value = (await api<{ items: MemberHit[] }>(storePath + '/members/search?q=' + encodeURIComponent(q))).items;
   });
 }
@@ -374,6 +378,7 @@ function attachMember(memberId: string) {
       }));
     }
     wallet.value = await api<WalletView>(storePath + '/members/' + memberId + '/wallet');
+    walletEntries.value = (await api<{ items: WalletEntry[] }>('/wallets/' + wallet.value.walletId + '/entries')).items;
     memberHits.value = [];
   });
 }
@@ -525,6 +530,14 @@ function refreshOperationData() {
               </button>
               <p v-if="order?.memberName" class="muted">当前会员 {{ order.memberName }}</p>
               <p v-if="wallet" class="muted">账面 {{ formatMoney(wallet.balanceMinor) }} · 可用 {{ formatMoney(wallet.availableMinor) }} · 期初 {{ wallet.openingStatus }}{{ wallet.canSpend ? '' : ' · 本店暂不扣钱包' }}</p>
+              <p v-if="wallet && wallet.differenceMinor !== '0'" class="muted">期初差额 {{ formatMoney(wallet.differenceMinor) }}（账面 {{ formatMoney(wallet.snapshotBalanceMinor) }} / 流水净额 {{ formatMoney(wallet.ledgerNetMinor) }}）</p>
+              <div v-if="walletEntries.length" class="wallet-entries">
+                <small>钱包流水</small>
+                <p v-for="entry in walletEntries" :key="entry.entryId" class="ledger-line">
+                  <span>{{ entry.scope === 'LEGACY' ? '历史' : entry.kind }} · {{ entry.sourceRef || entry.entryId }}</span>
+                  <b>{{ formatMoney(entry.amountMinor) }}</b>
+                </p>
+              </div>
             </div>
             <div class="total"><strong>应收</strong><b data-testid="payable">{{ formatMoney(payable) }}</b></div>
 

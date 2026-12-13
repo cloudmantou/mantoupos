@@ -4,9 +4,10 @@ import { ApiError, api, cashMinor, formatMoney } from './api.js';
 import type { RegisterContext } from './api.js';
 
 type Category = { categoryId: string; name: string; sortOrder: number; enabled: boolean; version: number; productCount: number };
+type Sku = { skuId: string; skuCode: string | null; spec: string; priceMinor: string; status: string; sellable: boolean; version?: number };
 type Product = {
-  productId: string; name: string; code: string; status: string; version: number; categoryName: string | null;
-  skus: { skuId: string; skuCode: string | null; spec: string; priceMinor: string; status: string; sellable: boolean }[];
+  productId: string; name: string; code: string; status: string; version: number; categoryName: string | null; singleSpec?: boolean;
+  skus: Sku[];
 };
 type Staff = { staffId: string; name: string; role: string; registerId: string | null };
 type Report = {
@@ -40,6 +41,12 @@ const adjustReason = ref('盘点调整');
 const roleStaff = ref('');
 const roleValue = ref<'CASHIER' | 'SUPERVISOR'>('CASHIER');
 const roleReason = ref('门店角色调整');
+const reportDate = ref('');
+const reviewNote = ref('已核对差异原因');
+const skuProductId = ref('');
+const skuSpec = ref('');
+const skuCode = ref('');
+const skuPrice = ref('10.00');
 
 async function run(work: () => Promise<void>) {
   if (active.value) return;
@@ -55,12 +62,15 @@ async function load() {
   categories.value = (await api<{ items: Category[] }>('/catalog/categories')).items;
   products.value = (await api<{ items: Product[] }>('/catalog/products')).items;
   staff.value = (await api<{ items: Staff[] }>(store + '/staff')).items;
-  report.value = await api<Report>('/reports/daily-reconciliation?storeId=STORE-01');
+  const dateQuery = reportDate.value ? '&businessDate=' + encodeURIComponent(reportDate.value) : '';
+  report.value = await api<Report>('/reports/daily-reconciliation?storeId=STORE-01' + dateQuery);
+  if (!reportDate.value) reportDate.value = report.value.businessDate;
   exceptions.value = (await api<{ items: ExceptionItem[] }>('/admin/legacy-exceptions')).items;
   inventory.value = (await api<{ items: typeof inventory.value }>(store + '/inventory')).items;
   if (!productCategory.value && categories.value[0]) productCategory.value = categories.value[0].categoryId;
   if (!adjustSku.value && inventory.value[0]) adjustSku.value = inventory.value[0].skuId;
   if (!roleStaff.value && staff.value[0]) roleStaff.value = staff.value[0].staffId;
+  if (!skuProductId.value && products.value[0]) skuProductId.value = products.value[0].productId;
 }
 
 onMounted(() => run(load));
@@ -84,6 +94,24 @@ function createProduct() {
     }, crypto.randomUUID());
     productName.value = '';
     productCode.value = '';
+    await load();
+    emit('refresh');
+  });
+}
+
+function addSku() {
+  return run(async () => {
+    const priceMinor = cashMinor(skuPrice.value);
+    if (!priceMinor) { error.value = '请输入有效规格售价'; return; }
+    if (!skuProductId.value || !skuSpec.value.trim() || !skuCode.value.trim()) {
+      error.value = '请填写规格、条码和所属商品';
+      return;
+    }
+    await api('/catalog/products/' + skuProductId.value + '/skus', 'POST', {
+      spec: skuSpec.value.trim(), skuCode: skuCode.value.trim(), priceMinor,
+    }, crypto.randomUUID());
+    skuSpec.value = '';
+    skuCode.value = '';
     await load();
     emit('refresh');
   });
@@ -127,6 +155,27 @@ function changeRole() {
     await load();
   });
 }
+
+function loadReport() {
+  return run(async () => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(reportDate.value)) {
+      error.value = '营业日格式应为 YYYY-MM-DD';
+      return;
+    }
+    report.value = await api<Report>(
+      '/reports/daily-reconciliation?storeId=STORE-01&businessDate=' + encodeURIComponent(reportDate.value),
+    );
+  });
+}
+
+function reviewException(item: ExceptionItem) {
+  return run(async () => {
+    await api('/admin/legacy-exceptions/' + item.exceptionId + '/review', 'POST', {
+      note: reviewNote.value.trim() || undefined,
+    }, crypto.randomUUID());
+    await load();
+  });
+}
 </script>
 
 <template>
@@ -166,13 +215,25 @@ function changeRole() {
         </label>
         <button class="primary" :disabled="active">保存商品</button>
       </form>
+      <form class="operation-fields section-rule" @submit.prevent="addSku">
+        <h3>追加规格</h3>
+        <label>商品
+          <select v-model="skuProductId">
+            <option v-for="item in products" :key="item.productId" :value="item.productId">{{ item.name }} · {{ item.code }}</option>
+          </select>
+        </label>
+        <label>规格名 <input v-model="skuSpec" required></label>
+        <label>规格条码 <input v-model="skuCode" required></label>
+        <label>售价（元） <input v-model="skuPrice" inputmode="decimal" required></label>
+        <button class="primary" :disabled="active">保存规格</button>
+      </form>
       <div v-for="product in products" :key="product.productId" class="admin-product">
         <div class="ledger-line">
           <strong>{{ product.name }} · {{ product.code }}</strong>
           <button :disabled="active" @click="toggleProduct(product)">{{ product.status === 'ACTIVE' ? '停用' : '启用' }}</button>
         </div>
         <div v-for="sku in product.skus" :key="sku.skuId" class="ledger-line">
-          <span>{{ sku.spec }} · {{ sku.skuCode || '默认码' }} · {{ formatMoney(sku.priceMinor) }}</span>
+          <span>{{ sku.spec }} · {{ sku.skuCode || '默认码' }} · {{ formatMoney(sku.priceMinor) }} · {{ sku.status }}</span>
           <button :disabled="active" @click="toggleSku(product, sku.skuId, sku.sellable)">{{ sku.sellable ? '下架' : '上架' }}</button>
         </div>
       </div>
@@ -215,6 +276,10 @@ function changeRole() {
     </div>
 
     <div v-else-if="tab === 'report' && report" class="panel">
+      <form class="operation-fields" @submit.prevent="loadReport">
+        <label>营业日 <input v-model="reportDate" placeholder="YYYY-MM-DD" required></label>
+        <button :disabled="active">按日期查询</button>
+      </form>
       <p class="muted">营业日 {{ report.businessDate }}</p>
       <div class="ledger-line"><span>现金实收</span><b>{{ formatMoney(report.cashReceivedMinor) }}</b></div>
       <div class="ledger-line"><span>已付现退款</span><b>{{ formatMoney(report.cashRefundedMinor) }}</b></div>
@@ -231,9 +296,14 @@ function changeRole() {
     </div>
 
     <div v-else class="panel">
+      <label class="operation-fields">审阅备注 <input v-model="reviewNote"></label>
       <p v-if="!exceptions.length" class="muted">暂无差异</p>
       <article v-for="item in exceptions" :key="item.exceptionId" class="admin-product">
-        <strong>{{ item.kind }} · {{ item.sourceRef }}</strong>
+        <div class="ledger-line">
+          <strong>{{ item.kind }} · {{ item.sourceRef }}</strong>
+          <button v-if="item.status === 'OPEN'" class="primary" :disabled="active" @click="reviewException(item)">标记已审阅</button>
+          <small v-else>{{ item.status }}</small>
+        </div>
         <p>{{ item.summary }}</p>
         <small>{{ item.status }}</small>
       </article>
