@@ -117,7 +117,7 @@ export function catalogAdminRoutes(api: FastifyInstance) {
         [actor.storeId, skuId],
       );
       await client.query(
-        "INSERT INTO inventory(pool_id,sku_id,on_hand,reserved) VALUES ('POOL-01',$1,0,0) ON CONFLICT DO NOTHING",
+        "INSERT INTO inventory(pool_id,sku_id,on_hand,reserved,avg_cost_minor) VALUES ('POOL-01',$1,0,0,0) ON CONFLICT DO NOTHING",
         [skuId],
       );
       await client.query(
@@ -187,7 +187,7 @@ export function catalogAdminRoutes(api: FastifyInstance) {
         [skuId, productId, body.skuCode, body.spec, body.priceMinor],
       );
       await client.query("INSERT INTO store_skus(store_id,sku_id,pool_id,sellable) VALUES ($1,$2,'POOL-01',true)", [actor.storeId, skuId]);
-      await client.query("INSERT INTO inventory(pool_id,sku_id,on_hand,reserved) VALUES ('POOL-01',$1,0,0)", [skuId]);
+      await client.query("INSERT INTO inventory(pool_id,sku_id,on_hand,reserved,avg_cost_minor) VALUES ('POOL-01',$1,0,0,0)", [skuId]);
       await client.query(
         'INSERT INTO catalog_codes(code,kind,product_id,sku_id) VALUES ($1,\'SKU\',$2,$3) ON CONFLICT DO NOTHING',
         [body.skuCode, productId, skuId],
@@ -241,7 +241,11 @@ export function catalogAdminRoutes(api: FastifyInstance) {
     requireCatalogAdmin(actor);
     const { storeId, skuId } = parse(storeParams.extend({ skuId: id }), request.params);
     checkStore(actor, storeId);
-    const body = parse(z.object({ sellable: z.boolean(), stockPoolId: id.default('POOL-01') }), request.body);
+    const body = parse(z.object({
+      sellable: z.boolean(),
+      stockPoolId: id.default('POOL-01'),
+      reorderQty: quantity.or(z.literal('0')).nullable().optional(),
+    }), request.body);
     return mutate(request, reply, actor, 'list-sku', { storeId, skuId, ...body }, async client => {
       const sku = await client.query(
         'SELECT s.id FROM skus s JOIN products p ON p.id=s.product_id WHERE s.id=$1 AND p.store_id=$2',
@@ -256,17 +260,33 @@ export function catalogAdminRoutes(api: FastifyInstance) {
           throw new BusinessError(409, 'SKU_RESERVED', '仍有在途预留，不能下架');
         }
       }
+      const reorderInput = body.reorderQty;
+      const reorderTouched = reorderInput !== undefined;
+      let reorderMilli: bigint | null = null;
+      if (reorderTouched && reorderInput !== null && reorderInput !== undefined) {
+        reorderMilli = reorderInput === '0' ? 0n : milli(reorderInput);
+      }
+      // null reorderQty clears the alert threshold; omitted leaves existing value.
       const { rows: [saved] } = await client.query(
-        `INSERT INTO store_skus(store_id,sku_id,pool_id,sellable) VALUES ($1,$2,$3,$4)
-         ON CONFLICT (store_id,sku_id) DO UPDATE SET pool_id=EXCLUDED.pool_id, sellable=EXCLUDED.sellable
-         RETURNING store_id AS "storeId", sku_id AS "skuId", pool_id AS "stockPoolId", sellable`,
-        [storeId, skuId, body.stockPoolId, body.sellable],
+        `INSERT INTO store_skus(store_id,sku_id,pool_id,sellable,reorder_qty_milli) VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (store_id,sku_id) DO UPDATE SET
+           pool_id=EXCLUDED.pool_id,
+           sellable=EXCLUDED.sellable,
+           reorder_qty_milli=CASE WHEN $6 THEN $5 ELSE store_skus.reorder_qty_milli END
+         RETURNING store_id AS "storeId", sku_id AS "skuId", pool_id AS "stockPoolId", sellable,
+                   reorder_qty_milli AS "reorderMilli"`,
+        [storeId, skuId, body.stockPoolId, body.sellable,
+          reorderMilli === null ? null : reorderMilli.toString(), reorderTouched],
       );
       await client.query(
-        'INSERT INTO inventory(pool_id,sku_id,on_hand,reserved) VALUES ($1,$2,0,0) ON CONFLICT DO NOTHING',
+        'INSERT INTO inventory(pool_id,sku_id,on_hand,reserved,avg_cost_minor) VALUES ($1,$2,0,0,0) ON CONFLICT DO NOTHING',
         [body.stockPoolId, skuId],
       );
-      return saved;
+      return {
+        ...saved,
+        reorderQty: saved.reorderMilli === null || saved.reorderMilli === undefined
+          ? null : decimalQuantity(saved.reorderMilli),
+      };
     });
   });
 

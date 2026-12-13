@@ -166,10 +166,47 @@ export function inventoryRoutes(api: FastifyInstance) {
     checkStore(actor, storeId);
     const query = parse(z.object({ skuId: id.optional(), productId: id.optional() }), request.query);
     const { rows } = await pool.query(
-      catalogSql+' AND p.store_id=$1 AND ($2::text IS NULL OR s.id=$2) AND ($3::text IS NULL OR p.id=$3) ORDER BY i.pool_id,s.id LIMIT 200',
+      `SELECT p.id AS "productId", p.name, p.code AS "productCode",
+              s.id AS "skuId", COALESCE(s.code, p.code) AS "skuCode", s.spec,
+              s.price_minor AS "priceMinor", i.pool_id AS "stockPoolId",
+              i.on_hand AS "onHandMilli", i.reserved AS "reservedMilli",
+              i.avg_cost_minor::text AS "avgCostMinor",
+              ss.sellable, ss.reorder_qty_milli AS "reorderMilli"
+         FROM inventory i
+         JOIN stock_pools sp ON sp.id=i.pool_id AND sp.store_id=$1
+         JOIN skus s ON s.id=i.sku_id
+         JOIN products p ON p.id=s.product_id AND p.store_id=$1
+         JOIN store_skus ss ON ss.sku_id=s.id AND ss.store_id=$1 AND ss.pool_id=i.pool_id
+        WHERE ($2::text IS NULL OR s.id=$2) AND ($3::text IS NULL OR p.id=$3)
+        ORDER BY i.pool_id, p.id, s.id LIMIT 200`,
       [storeId, query.skuId ?? null, query.productId ?? null],
     );
-    return { items: rows.map(stockFields) };
+    return {
+      items: rows.map(row => {
+        const availableMilli = BigInt(row.onHandMilli) - BigInt(row.reservedMilli);
+        const avgCost = BigInt(row.avgCostMinor);
+        const reorderMilli = row.reorderMilli === null || row.reorderMilli === undefined
+          ? null : BigInt(row.reorderMilli);
+        return {
+          productId: row.productId,
+          name: row.name,
+          productCode: row.productCode,
+          skuId: row.skuId,
+          skuCode: row.skuCode,
+          spec: row.spec,
+          priceMinor: row.priceMinor,
+          stockPoolId: row.stockPoolId,
+          sellable: row.sellable,
+          onHandQty: decimalQuantity(row.onHandMilli),
+          reservedQty: decimalQuantity(row.reservedMilli),
+          availableQty: decimalQuantity(availableMilli),
+          avgCostMinor: row.avgCostMinor,
+          inventoryValueMinor: ((availableMilli * avgCost) / 1000n).toString(),
+          reorderQty: reorderMilli === null ? null : decimalQuantity(reorderMilli),
+          lowStock: reorderMilli !== null && availableMilli <= reorderMilli,
+        };
+      }),
+    };
   });
 
   api.get('/stock-pools/:poolId/movements', async request => {
@@ -180,12 +217,26 @@ export function inventoryRoutes(api: FastifyInstance) {
       throw new BusinessError(403, 'POOL_FORBIDDEN', '当前终端无权访问此库存池');
     }
     const { rows } = await pool.query(
-      `SELECT id AS "movementId",pool_id AS "stockPoolId",sku_id AS "skuId",order_id AS "orderId",
-              line_id AS "orderLineId",delta,created_at AS "createdAt", return_receipt_id AS "returnReceiptId",
-              adjustment_id AS "adjustmentId",
-              CASE WHEN adjustment_id IS NOT NULL THEN 'ADJUST' WHEN return_receipt_id IS NULL THEN 'SALE' ELSE 'RETURN' END AS kind
-       FROM inventory_movements WHERE pool_id=$1 AND ($2::text IS NULL OR sku_id=$2)
-       AND ($3::text IS NULL OR order_id=$3) ORDER BY created_at DESC,id LIMIT 200`,
+      `SELECT m.id AS "movementId", m.pool_id AS "stockPoolId", m.sku_id AS "skuId",
+              p.name AS "productName", s.spec,
+              m.order_id AS "orderId", m.line_id AS "orderLineId", m.delta,
+              m.created_at AS "createdAt", m.return_receipt_id AS "returnReceiptId",
+              m.adjustment_id AS "adjustmentId", m.purchase_receipt_line_id AS "purchaseReceiptLineId",
+              pr.id AS "purchaseReceiptId", pr.document_ref AS "purchaseDocumentRef",
+              CASE
+                WHEN m.purchase_receipt_line_id IS NOT NULL THEN 'PURCHASE'
+                WHEN m.adjustment_id IS NOT NULL THEN 'ADJUST'
+                WHEN m.return_receipt_id IS NOT NULL THEN 'RETURN'
+                ELSE 'SALE'
+              END AS kind
+         FROM inventory_movements m
+         JOIN skus s ON s.id=m.sku_id
+         JOIN products p ON p.id=s.product_id
+         LEFT JOIN purchase_receipt_lines pl ON pl.id=m.purchase_receipt_line_id
+         LEFT JOIN purchase_receipts pr ON pr.id=pl.receipt_id
+        WHERE m.pool_id=$1 AND ($2::text IS NULL OR m.sku_id=$2)
+          AND ($3::text IS NULL OR m.order_id=$3)
+        ORDER BY m.created_at DESC, m.id LIMIT 200`,
       [poolId,query.skuId ?? null,query.orderId ?? null],
     );
     return { items: rows.map(({delta,...row})=>({...row,quantityDelta:decimalQuantity(delta)})) };

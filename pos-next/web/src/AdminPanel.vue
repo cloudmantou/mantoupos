@@ -33,7 +33,7 @@ type DiningTable = { tableId: string; name: string; seats: number; areaId: strin
 const props = defineProps<{ register: RegisterContext }>();
 const emit = defineEmits<{ close: []; refresh: [] }>();
 
-const tab = ref<'catalog' | 'stock' | 'staff' | 'wallets' | 'report' | 'exceptions' | 'hardware'>('catalog');
+const tab = ref<'catalog' | 'stock' | 'staff' | 'wallets' | 'report' | 'exceptions' | 'hardware'>('stock');
 const error = ref('');
 const active = ref(false);
 const categories = ref<Category[]>([]);
@@ -42,7 +42,26 @@ const staff = ref<Staff[]>([]);
 const wallets = ref<WalletAccess[]>([]);
 const report = ref<Report | null>(null);
 const exceptions = ref<ExceptionItem[]>([]);
-const inventory = ref<{ skuId: string; name: string; spec: string; onHandQty: string; reservedQty: string; availableQty: string }[]>([]);
+type InventoryRow = {
+  skuId: string; name: string; spec: string; sellable?: boolean;
+  onHandQty: string; reservedQty: string; availableQty: string;
+  avgCostMinor?: string; inventoryValueMinor?: string;
+  reorderQty?: string | null; lowStock?: boolean;
+};
+type StockMovement = {
+  movementId: string; skuId: string; productName: string; spec: string; kind: string;
+  quantityDelta: string; createdAt: string; purchaseReceiptId?: string | null;
+  purchaseDocumentRef?: string | null; orderId?: string | null; adjustmentId?: string | null;
+};
+type Supplier = { supplierId: string; name: string; note: string | null };
+type PurchaseReceipt = {
+  receiptId: string; documentRef: string | null; supplierName: string | null;
+  totalCostMinor: string; postedAt: string;
+};
+const inventory = ref<InventoryRow[]>([]);
+const movements = ref<StockMovement[]>([]);
+const suppliers = ref<Supplier[]>([]);
+const purchases = ref<PurchaseReceipt[]>([]);
 const hardwareChecks = ref<HardwareCheck[]>([]);
 const hardwareEvents = ref<HardwareEvent[]>([]);
 const diningTables = ref<DiningTable[]>([]);
@@ -73,6 +92,16 @@ const adjustWalletId = ref('');
 const adjustAmount = ref('1.00');
 const adjustSigned = ref<'CREDIT' | 'DEBIT'>('CREDIT');
 const walletAdjustReason = ref('余款调整');
+const purchaseSku = ref('');
+const purchaseQty = ref('10');
+const purchaseCost = ref('8.00');
+const purchaseSupplier = ref('');
+const purchaseRef = ref('');
+const purchaseNote = ref('本机采购入库');
+const supplierName = ref('');
+const ledgerSku = ref('');
+const reorderSku = ref('');
+const reorderQty = ref('2');
 
 async function run(work: () => Promise<void>) {
   if (active.value) return;
@@ -93,7 +122,12 @@ async function load() {
   report.value = await api<Report>('/reports/daily-reconciliation?storeId=STORE-01' + dateQuery);
   if (!reportDate.value) reportDate.value = report.value.businessDate;
   exceptions.value = (await api<{ items: ExceptionItem[] }>('/admin/legacy-exceptions')).items;
-  inventory.value = (await api<{ items: typeof inventory.value }>(store + '/inventory')).items;
+  inventory.value = (await api<{ items: InventoryRow[] }>(store + '/inventory')).items;
+  movements.value = (await api<{ items: StockMovement[] }>(
+    '/stock-pools/POOL-01/movements' + (ledgerSku.value ? '?skuId=' + encodeURIComponent(ledgerSku.value) : ''),
+  )).items;
+  suppliers.value = (await api<{ items: Supplier[] }>(store + '/suppliers')).items;
+  purchases.value = (await api<{ items: PurchaseReceipt[] }>('/stock-pools/POOL-01/purchase-receipts')).items;
   const hardware = await api<{ items: HardwareCheck[]; events: HardwareEvent[]; note: string }>(store + '/hardware/checks');
   hardwareChecks.value = hardware.items;
   hardwareEvents.value = hardware.events;
@@ -101,6 +135,9 @@ async function load() {
   diningTables.value = (await api<{ items: DiningTable[] }>(store + '/dining-tables')).items;
   if (!productCategory.value && categories.value[0]) productCategory.value = categories.value[0].categoryId;
   if (!adjustSku.value && inventory.value[0]) adjustSku.value = inventory.value[0].skuId;
+  if (!purchaseSku.value && inventory.value[0]) purchaseSku.value = inventory.value[0].skuId;
+  if (!reorderSku.value && inventory.value[0]) reorderSku.value = inventory.value[0].skuId;
+  if (!purchaseSupplier.value && suppliers.value[0]) purchaseSupplier.value = suppliers.value[0].supplierId;
   if (!roleStaff.value && staff.value[0]) roleStaff.value = staff.value[0].staffId;
   if (!skuProductId.value && products.value[0]) skuProductId.value = products.value[0].productId;
   if (!hwRegister.value) hwRegister.value = props.register.registerId;
@@ -178,6 +215,59 @@ function adjustStock() {
     countedQty.value = '';
     await load();
     emit('refresh');
+  });
+}
+
+function createSupplier() {
+  return run(async () => {
+    if (!supplierName.value.trim()) { error.value = '请输入供应商名称'; return; }
+    await api('/stores/STORE-01/suppliers', 'POST', {
+      name: supplierName.value.trim(), note: '后台新建',
+    }, crypto.randomUUID());
+    supplierName.value = '';
+    await load();
+  });
+}
+
+function postPurchase() {
+  return run(async () => {
+    const unitCostMinor = cashMinor(purchaseCost.value);
+    if (!unitCostMinor) { error.value = '请输入有效进价'; return; }
+    if (!purchaseQty.value.trim()) { error.value = '请输入入库数量'; return; }
+    await api('/stock-pools/POOL-01/purchase-receipts', 'POST', {
+      supplierId: purchaseSupplier.value || undefined,
+      documentRef: purchaseRef.value.trim() || undefined,
+      note: purchaseNote.value.trim() || undefined,
+      lines: [{
+        skuId: purchaseSku.value,
+        quantity: purchaseQty.value.trim(),
+        unitCostMinor,
+      }],
+    }, crypto.randomUUID());
+    purchaseQty.value = '10';
+    await load();
+    emit('refresh');
+  });
+}
+
+function saveReorder() {
+  return run(async () => {
+    const item = inventory.value.find(row => row.skuId === reorderSku.value);
+    if (!item) { error.value = '请选择规格'; return; }
+    await api('/stores/STORE-01/catalog/skus/' + item.skuId, 'PUT', {
+      sellable: item.sellable !== false,
+      stockPoolId: 'POOL-01',
+      reorderQty: reorderQty.value.trim() || null,
+    }, crypto.randomUUID());
+    await load();
+  });
+}
+
+function filterLedger() {
+  return run(async () => {
+    movements.value = (await api<{ items: StockMovement[] }>(
+      '/stock-pools/POOL-01/movements' + (ledgerSku.value ? '?skuId=' + encodeURIComponent(ledgerSku.value) : ''),
+    )).items;
   });
 }
 
@@ -266,7 +356,7 @@ function adjustWallet() {
     <p v-if="error" class="message" role="alert">{{ error }}</p>
     <div class="action-group admin-tabs">
       <button :class="{ primary: tab === 'catalog' }" @click="tab = 'catalog'">商品目录</button>
-      <button :class="{ primary: tab === 'stock' }" @click="tab = 'stock'">库存调整</button>
+      <button :class="{ primary: tab === 'stock' }" @click="tab = 'stock'">进销存</button>
       <button :class="{ primary: tab === 'staff' }" @click="tab = 'staff'">员工角色</button>
       <button :class="{ primary: tab === 'wallets' }" @click="tab = 'wallets'">钱包扣款</button>
       <button :class="{ primary: tab === 'hardware' }" @click="tab = 'hardware'">硬件验收</button>
@@ -320,7 +410,64 @@ function adjustWallet() {
     </div>
 
     <div v-else-if="tab === 'stock'" class="panel">
-      <form class="operation-fields" @submit.prevent="adjustStock">
+      <h3>库存余额</h3>
+      <p v-if="inventory.some(item => item.lowStock)" class="message" role="status">有规格低于补货点，请安排采购入库。</p>
+      <p v-for="item in inventory" :key="item.skuId" class="ledger-line">
+        <span>{{ item.name }} · {{ item.spec }}{{ item.lowStock ? ' · 低库存' : '' }}</span>
+        <b>
+          可售 {{ item.availableQty }}
+          · 均价 {{ formatMoney(item.avgCostMinor ?? '0') }}
+          · 货值 {{ formatMoney(item.inventoryValueMinor ?? '0') }}
+        </b>
+      </p>
+
+      <form class="operation-fields section-rule" @submit.prevent="createSupplier">
+        <h3>供应商</h3>
+        <label>名称 <input v-model="supplierName" required></label>
+        <button :disabled="active">新建供应商</button>
+      </form>
+      <p v-for="item in suppliers" :key="item.supplierId" class="ledger-line">
+        <span>{{ item.name }}</span><small>{{ item.note || item.supplierId }}</small>
+      </p>
+
+      <form class="operation-fields section-rule" @submit.prevent="postPurchase">
+        <h3>采购入库</h3>
+        <label>规格
+          <select v-model="purchaseSku">
+            <option v-for="item in inventory" :key="item.skuId" :value="item.skuId">{{ item.name }} · {{ item.spec }}</option>
+          </select>
+        </label>
+        <label>数量 <input v-model="purchaseQty" inputmode="decimal" required></label>
+        <label>进价（元） <input v-model="purchaseCost" inputmode="decimal" required></label>
+        <label>供应商
+          <select v-model="purchaseSupplier">
+            <option value="">不指定</option>
+            <option v-for="item in suppliers" :key="item.supplierId" :value="item.supplierId">{{ item.name }}</option>
+          </select>
+        </label>
+        <label>单据号 <input v-model="purchaseRef" placeholder="可选"></label>
+        <label>备注 <input v-model="purchaseNote"></label>
+        <button class="primary" :disabled="active">确认入库</button>
+      </form>
+      <p v-for="item in purchases" :key="item.receiptId" class="ledger-line">
+        <span>{{ item.documentRef || item.receiptId.slice(0, 8) }} · {{ item.supplierName || '无供应商' }}</span>
+        <b>{{ formatMoney(item.totalCostMinor) }}</b>
+      </p>
+
+      <form class="operation-fields section-rule" @submit.prevent="saveReorder">
+        <h3>补货点</h3>
+        <label>规格
+          <select v-model="reorderSku">
+            <option v-for="item in inventory" :key="item.skuId" :value="item.skuId">
+              {{ item.name }} · {{ item.spec }} · 当前 {{ item.reorderQty ?? '未设' }}
+            </option>
+          </select>
+        </label>
+        <label>低于数量告警 <input v-model="reorderQty" inputmode="decimal" required></label>
+        <button :disabled="active">保存补货点</button>
+      </form>
+
+      <form class="operation-fields section-rule" @submit.prevent="adjustStock">
         <h3>盘点调整</h3>
         <label>规格
           <select v-model="adjustSku">
@@ -331,9 +478,21 @@ function adjustWallet() {
         <label>原因 <input v-model="adjustReason" required></label>
         <button class="primary" :disabled="active">确认调整</button>
       </form>
-      <p v-for="item in inventory" :key="item.skuId" class="ledger-line">
-        <span>{{ item.name }} · {{ item.spec }}</span>
-        <b>现存 {{ item.onHandQty }} / 预留 {{ item.reservedQty }} / 可售 {{ item.availableQty }}</b>
+
+      <form class="operation-fields section-rule" @submit.prevent="filterLedger">
+        <h3>库存流水</h3>
+        <label>规格筛选
+          <select v-model="ledgerSku">
+            <option value="">全部</option>
+            <option v-for="item in inventory" :key="item.skuId" :value="item.skuId">{{ item.name }} · {{ item.spec }}</option>
+          </select>
+        </label>
+        <button :disabled="active">刷新流水</button>
+      </form>
+      <p v-if="!movements.length" class="muted">暂无库存流水</p>
+      <p v-for="item in movements" :key="item.movementId" class="ledger-line">
+        <span>{{ item.kind }} · {{ item.productName }} · {{ item.spec }}</span>
+        <b>{{ item.quantityDelta }}</b>
       </p>
     </div>
 

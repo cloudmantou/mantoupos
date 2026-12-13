@@ -131,6 +131,12 @@ try {
     await client.query(
       "INSERT INTO dining_tables VALUES ('TABLE-01','AREA-01','A1',4),('TABLE-02','AREA-01','A2',2) ON CONFLICT DO NOTHING",
     );
+    await client.query(
+      "INSERT INTO suppliers VALUES ('SUP-01','STORE-01','演练供应商','本机入库测试') ON CONFLICT DO NOTHING",
+    );
+    await client.query(
+      "UPDATE store_skus SET reorder_qty_milli=2000 WHERE store_id='STORE-01' AND sku_id='SKU-X' AND reorder_qty_milli IS NULL",
+    );
   });
   console.log('本机测试数据已就绪，测试登录凭据位于 .local/test-credentials.json。');
 } finally {

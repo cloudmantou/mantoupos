@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS inventory (
     reserved bigint NOT NULL DEFAULT 0 CHECK (reserved >= 0 AND reserved <= on_hand),
     PRIMARY KEY (pool_id, sku_id)
 );
+ALTER TABLE inventory ADD COLUMN IF NOT EXISTS avg_cost_minor bigint NOT NULL DEFAULT 0 CHECK (avg_cost_minor >= 0);
 
 CREATE SEQUENCE IF NOT EXISTS order_number_seq;
 CREATE TABLE IF NOT EXISTS orders (
@@ -302,6 +303,8 @@ CREATE TABLE IF NOT EXISTS store_skus (
     sellable boolean NOT NULL DEFAULT true,
     PRIMARY KEY (store_id, sku_id)
 );
+ALTER TABLE store_skus ADD COLUMN IF NOT EXISTS reorder_qty_milli bigint
+    CHECK (reorder_qty_milli IS NULL OR reorder_qty_milli >= 0);
 
 CREATE TABLE IF NOT EXISTS catalog_codes (
     code text NOT NULL,
@@ -327,14 +330,54 @@ CREATE TABLE IF NOT EXISTS stock_adjustments (
 ALTER TABLE inventory_movements ALTER COLUMN order_id DROP NOT NULL;
 ALTER TABLE inventory_movements ALTER COLUMN line_id DROP NOT NULL;
 ALTER TABLE inventory_movements ADD COLUMN IF NOT EXISTS adjustment_id text REFERENCES stock_adjustments;
+
+CREATE TABLE IF NOT EXISTS suppliers (
+    id text PRIMARY KEY,
+    store_id text NOT NULL REFERENCES stores,
+    name text NOT NULL,
+    note text,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS suppliers_store ON suppliers (store_id, name);
+
+CREATE TABLE IF NOT EXISTS purchase_receipts (
+    id text PRIMARY KEY,
+    store_id text NOT NULL REFERENCES stores,
+    pool_id text NOT NULL REFERENCES stock_pools,
+    supplier_id text REFERENCES suppliers,
+    document_ref text,
+    note text,
+    staff_id text NOT NULL REFERENCES staff,
+    total_cost_minor bigint NOT NULL DEFAULT 0 CHECK (total_cost_minor >= 0),
+    posted_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS purchase_receipts_pool ON purchase_receipts (pool_id, posted_at DESC);
+
+CREATE TABLE IF NOT EXISTS purchase_receipt_lines (
+    id text PRIMARY KEY,
+    receipt_id text NOT NULL REFERENCES purchase_receipts,
+    sku_id text NOT NULL REFERENCES skus,
+    quantity bigint NOT NULL CHECK (quantity > 0),
+    unit_cost_minor bigint NOT NULL CHECK (unit_cost_minor >= 0),
+    line_cost_minor bigint NOT NULL CHECK (line_cost_minor >= 0),
+    UNIQUE (receipt_id, sku_id)
+);
+
+ALTER TABLE inventory_movements ADD COLUMN IF NOT EXISTS purchase_receipt_line_id text REFERENCES purchase_receipt_lines;
 ALTER TABLE inventory_movements DROP CONSTRAINT IF EXISTS inventory_movement_direction;
 ALTER TABLE inventory_movements ADD CONSTRAINT inventory_movement_direction CHECK (
-    (adjustment_id IS NULL AND return_receipt_id IS NULL AND delta < 0 AND line_id IS NOT NULL AND order_id IS NOT NULL)
-    OR (adjustment_id IS NULL AND return_receipt_id IS NOT NULL AND delta > 0)
-    OR (adjustment_id IS NOT NULL AND return_receipt_id IS NULL AND line_id IS NULL AND order_id IS NULL AND delta <> 0)
+    (adjustment_id IS NULL AND return_receipt_id IS NULL AND purchase_receipt_line_id IS NULL
+      AND delta < 0 AND line_id IS NOT NULL AND order_id IS NOT NULL)
+    OR (adjustment_id IS NULL AND return_receipt_id IS NOT NULL AND purchase_receipt_line_id IS NULL AND delta > 0)
+    OR (adjustment_id IS NOT NULL AND return_receipt_id IS NULL AND purchase_receipt_line_id IS NULL
+      AND line_id IS NULL AND order_id IS NULL AND delta <> 0)
+    OR (purchase_receipt_line_id IS NOT NULL AND adjustment_id IS NULL AND return_receipt_id IS NULL
+      AND line_id IS NULL AND order_id IS NULL AND delta > 0)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS inventory_one_adjustment_movement
     ON inventory_movements (adjustment_id) WHERE adjustment_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS inventory_one_purchase_movement
+    ON inventory_movements (purchase_receipt_line_id) WHERE purchase_receipt_line_id IS NOT NULL;
 
 ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_status_check;
 ALTER TABLE orders ADD CONSTRAINT orders_status_check
