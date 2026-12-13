@@ -1,0 +1,93 @@
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { pool } from './db.js';
+import { actorFor } from './register.js';
+import { BusinessError, checkStore, id, parse, requireSupervisor } from './http.js';
+
+export function reportRoutes(api: FastifyInstance) {
+  api.get('/reports/daily-reconciliation', async request => {
+    const actor = await actorFor(request);
+    requireSupervisor(actor);
+    const query = parse(z.object({
+      storeId: id,
+      businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    }), request.query);
+    checkStore(actor, query.storeId);
+    const date = query.businessDate ?? (await pool.query(
+      `SELECT COALESCE(
+          (SELECT business_date::text FROM shifts WHERE store_id=$1 ORDER BY business_date DESC, opened_at DESC LIMIT 1),
+          (SELECT to_char(now() AT TIME ZONE zone,'YYYY-MM-DD') FROM stores WHERE id=$1)
+        ) AS d`,
+      [query.storeId],
+    )).rows[0].d;
+    const { rows: [cash] } = await pool.query(
+      `SELECT COALESCE(sum(p.received_minor),0)::text AS "cashReceivedMinor",
+              COALESCE((SELECT sum(d.amount_minor) FROM refund_cash_disbursements d
+                         JOIN shifts s ON s.id=d.payout_shift_id
+                        WHERE s.store_id=$1 AND d.business_date=$2::date),0)::text AS "cashRefundedMinor",
+              count(DISTINCT p.order_id)::int AS "paidOrderCount"
+         FROM payments p JOIN shifts s ON s.id=p.shift_id
+        WHERE s.store_id=$1 AND s.business_date=$2::date`,
+      [query.storeId, date],
+    );
+    const { rows: shifts } = await pool.query(
+      `SELECT sh.id AS "shiftId", sh.register_id AS "registerId", sh.opening_cash::text AS "openingCashMinor",
+              sh.closed_at IS NULL AS open,
+              COALESCE((SELECT sum(received_minor) FROM payments p WHERE p.shift_id=sh.id),0)::text AS "cashReceivedMinor",
+              COALESCE((SELECT sum(amount_minor) FROM refund_cash_disbursements d WHERE d.payout_shift_id=sh.id),0)::text AS "cashRefundedMinor",
+              sc.summary
+         FROM shifts sh LEFT JOIN shift_closures sc ON sc.shift_id=sh.id
+        WHERE sh.store_id=$1 AND sh.business_date=$2::date
+        ORDER BY sh.opened_at, sh.id`,
+      [query.storeId, date],
+    );
+    const { rows: pending } = await pool.query(
+      `SELECT r.id AS "refundId", o.id AS "orderId", 'POS-'||o.number AS "orderNo", rp.amount_minor::text AS "amountMinor",
+              rp.assigned_register_id AS "assignedRegisterId"
+         FROM refunds r JOIN refund_payments rp ON rp.refund_id=r.id JOIN orders o ON o.id=r.order_id
+        WHERE o.store_id=$1 AND r.status='PENDING_CASH_DISBURSEMENT'
+        ORDER BY r.created_at`,
+      [query.storeId],
+    );
+    const received = BigInt(cash.cashReceivedMinor);
+    const refunded = BigInt(cash.cashRefundedMinor);
+    return {
+      storeId: query.storeId,
+      businessDate: date,
+      cashReceivedMinor: cash.cashReceivedMinor,
+      cashRefundedMinor: cash.cashRefundedMinor,
+      netCashMinor: (received - refunded).toString(),
+      paidOrderCount: cash.paidOrderCount,
+      pendingRefunds: pending,
+      shifts: shifts.map(shift => ({
+        ...shift,
+        expectedCashMinor: (BigInt(shift.openingCashMinor) + BigInt(shift.cashReceivedMinor) - BigInt(shift.cashRefundedMinor)).toString(),
+      })),
+    };
+  });
+
+  api.get('/admin/legacy-exceptions', async request => {
+    const actor = await actorFor(request);
+    requireSupervisor(actor);
+    const query = parse(z.object({ status: z.enum(['OPEN', 'REVIEWED']).optional() }), request.query);
+    const { rows } = await pool.query(
+      `SELECT id AS "exceptionId", kind, source_ref AS "sourceRef", summary, status, evidence
+         FROM legacy_exceptions WHERE ($1::text IS NULL OR status=$1) ORDER BY id`,
+      [query.status ?? null],
+    );
+    return { items: rows };
+  });
+
+  api.get('/stores/:storeId/dining-tables', async request => {
+    const actor = await actorFor(request);
+    const { storeId } = parse(z.object({ storeId: id }), request.params);
+    checkStore(actor, storeId);
+    const { rows } = await pool.query(
+      `SELECT t.id AS "tableId", t.name, t.seats, a.id AS "areaId", a.name AS "areaName"
+         FROM dining_tables t JOIN dining_areas a ON a.id=t.area_id
+        WHERE a.store_id=$1 ORDER BY a.id, t.id`,
+      [storeId],
+    );
+    return { items: rows, note: '餐饮桌台仅保留历史模型，首版不开放开台结账。' };
+  });
+}

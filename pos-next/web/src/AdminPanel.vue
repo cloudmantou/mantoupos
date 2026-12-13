@@ -1,0 +1,242 @@
+<script setup lang="ts">
+import { onMounted, ref } from 'vue';
+import { ApiError, api, cashMinor, formatMoney } from './api.js';
+import type { RegisterContext } from './api.js';
+
+type Category = { categoryId: string; name: string; sortOrder: number; enabled: boolean; version: number; productCount: number };
+type Product = {
+  productId: string; name: string; code: string; status: string; version: number; categoryName: string | null;
+  skus: { skuId: string; skuCode: string | null; spec: string; priceMinor: string; status: string; sellable: boolean }[];
+};
+type Staff = { staffId: string; name: string; role: string; registerId: string | null };
+type Report = {
+  businessDate: string; cashReceivedMinor: string; cashRefundedMinor: string; netCashMinor: string; paidOrderCount: number;
+  pendingRefunds: { refundId: string; orderNo: string; amountMinor: string }[];
+  shifts: { shiftId: string; registerId: string; open: boolean; expectedCashMinor: string; cashReceivedMinor: string; cashRefundedMinor: string }[];
+};
+type ExceptionItem = { exceptionId: string; kind: string; sourceRef: string; summary: string; status: string };
+
+const props = defineProps<{ register: RegisterContext }>();
+const emit = defineEmits<{ close: []; refresh: [] }>();
+
+const tab = ref<'catalog' | 'stock' | 'staff' | 'report' | 'exceptions'>('catalog');
+const error = ref('');
+const active = ref(false);
+const categories = ref<Category[]>([]);
+const products = ref<Product[]>([]);
+const staff = ref<Staff[]>([]);
+const report = ref<Report | null>(null);
+const exceptions = ref<ExceptionItem[]>([]);
+const inventory = ref<{ skuId: string; name: string; spec: string; onHandQty: string; reservedQty: string; availableQty: string }[]>([]);
+
+const categoryName = ref('新分类');
+const productName = ref('');
+const productCode = ref('');
+const productPrice = ref('10.00');
+const productCategory = ref('');
+const countedQty = ref('');
+const adjustSku = ref('');
+const adjustReason = ref('盘点调整');
+const roleStaff = ref('');
+const roleValue = ref<'CASHIER' | 'SUPERVISOR'>('CASHIER');
+const roleReason = ref('门店角色调整');
+
+async function run(work: () => Promise<void>) {
+  if (active.value) return;
+  active.value = true;
+  error.value = '';
+  try { await work(); }
+  catch (reason) { error.value = reason instanceof ApiError ? reason.message : '后台请求失败'; }
+  finally { active.value = false; }
+}
+
+async function load() {
+  const store = '/stores/STORE-01';
+  categories.value = (await api<{ items: Category[] }>('/catalog/categories')).items;
+  products.value = (await api<{ items: Product[] }>('/catalog/products')).items;
+  staff.value = (await api<{ items: Staff[] }>(store + '/staff')).items;
+  report.value = await api<Report>('/reports/daily-reconciliation?storeId=STORE-01');
+  exceptions.value = (await api<{ items: ExceptionItem[] }>('/admin/legacy-exceptions')).items;
+  inventory.value = (await api<{ items: typeof inventory.value }>(store + '/inventory')).items;
+  if (!productCategory.value && categories.value[0]) productCategory.value = categories.value[0].categoryId;
+  if (!adjustSku.value && inventory.value[0]) adjustSku.value = inventory.value[0].skuId;
+  if (!roleStaff.value && staff.value[0]) roleStaff.value = staff.value[0].staffId;
+}
+
+onMounted(() => run(load));
+
+function saveCategory() {
+  return run(async () => {
+    await api('/catalog/categories/' + crypto.randomUUID(), 'PUT', {
+      name: categoryName.value.trim(), sortOrder: categories.value.length + 1, enabled: true,
+    }, crypto.randomUUID());
+    await load();
+  });
+}
+
+function createProduct() {
+  return run(async () => {
+    const priceMinor = cashMinor(productPrice.value);
+    if (!priceMinor) { error.value = '请输入有效售价'; return; }
+    await api('/catalog/products', 'POST', {
+      name: productName.value.trim(), code: productCode.value.trim(), categoryId: productCategory.value || undefined,
+      singleSpec: true, priceMinor,
+    }, crypto.randomUUID());
+    productName.value = '';
+    productCode.value = '';
+    await load();
+    emit('refresh');
+  });
+}
+
+function toggleProduct(product: Product) {
+  return run(async () => {
+    await api('/catalog/products/' + product.productId, 'PATCH', {
+      expectedVersion: product.version, status: product.status === 'ACTIVE' ? 'DISABLED' : 'ACTIVE',
+    }, crypto.randomUUID());
+    await load();
+    emit('refresh');
+  });
+}
+
+function toggleSku(product: Product, skuId: string, sellable: boolean) {
+  return run(async () => {
+    await api('/stores/STORE-01/catalog/skus/' + skuId, 'PUT', { sellable: !sellable, stockPoolId: 'POOL-01' }, crypto.randomUUID());
+    await load();
+    emit('refresh');
+  });
+}
+
+function adjustStock() {
+  return run(async () => {
+    if (!countedQty.value.trim()) { error.value = '请输入实盘数量'; return; }
+    await api('/stock-pools/POOL-01/adjustments', 'POST', {
+      skuId: adjustSku.value, countedQty: countedQty.value.trim(), reason: adjustReason.value.trim(),
+    }, crypto.randomUUID());
+    countedQty.value = '';
+    await load();
+    emit('refresh');
+  });
+}
+
+function changeRole() {
+  return run(async () => {
+    await api('/stores/STORE-01/staff/' + roleStaff.value + '/role', 'PUT', {
+      role: roleValue.value, reason: roleReason.value.trim(),
+    }, crypto.randomUUID());
+    await load();
+  });
+}
+</script>
+
+<template>
+  <section class="operation admin-panel">
+    <div class="panel-heading">
+      <h2>门店后台</h2>
+      <button :disabled="active" @click="emit('close')">返回收银台</button>
+    </div>
+    <p class="muted">{{ props.register.storeName }} · 主管 {{ props.register.staffName }}</p>
+    <p v-if="error" class="message" role="alert">{{ error }}</p>
+    <div class="action-group admin-tabs">
+      <button :class="{ primary: tab === 'catalog' }" @click="tab = 'catalog'">商品目录</button>
+      <button :class="{ primary: tab === 'stock' }" @click="tab = 'stock'">库存调整</button>
+      <button :class="{ primary: tab === 'staff' }" @click="tab = 'staff'">员工角色</button>
+      <button :class="{ primary: tab === 'report' }" @click="tab = 'report'">营业对账</button>
+      <button :class="{ primary: tab === 'exceptions' }" @click="tab = 'exceptions'">差异审阅</button>
+    </div>
+
+    <div v-if="tab === 'catalog'" class="panel">
+      <form class="operation-fields" @submit.prevent="saveCategory">
+        <h3>分类</h3>
+        <label>新分类名称 <input v-model="categoryName" required></label>
+        <button :disabled="active">保存分类</button>
+      </form>
+      <p v-for="item in categories" :key="item.categoryId" class="ledger-line">
+        <span>{{ item.name }}</span><small>{{ item.productCount }} 个商品</small>
+      </p>
+      <form class="operation-fields section-rule" @submit.prevent="createProduct">
+        <h3>新建单规格商品</h3>
+        <label>名称 <input v-model="productName" required></label>
+        <label>商品码 <input v-model="productCode" required></label>
+        <label>售价（元） <input v-model="productPrice" inputmode="decimal" required></label>
+        <label>分类
+          <select v-model="productCategory">
+            <option v-for="item in categories" :key="item.categoryId" :value="item.categoryId">{{ item.name }}</option>
+          </select>
+        </label>
+        <button class="primary" :disabled="active">保存商品</button>
+      </form>
+      <div v-for="product in products" :key="product.productId" class="admin-product">
+        <div class="ledger-line">
+          <strong>{{ product.name }} · {{ product.code }}</strong>
+          <button :disabled="active" @click="toggleProduct(product)">{{ product.status === 'ACTIVE' ? '停用' : '启用' }}</button>
+        </div>
+        <div v-for="sku in product.skus" :key="sku.skuId" class="ledger-line">
+          <span>{{ sku.spec }} · {{ sku.skuCode || '默认码' }} · {{ formatMoney(sku.priceMinor) }}</span>
+          <button :disabled="active" @click="toggleSku(product, sku.skuId, sku.sellable)">{{ sku.sellable ? '下架' : '上架' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-else-if="tab === 'stock'" class="panel">
+      <form class="operation-fields" @submit.prevent="adjustStock">
+        <h3>盘点调整</h3>
+        <label>规格
+          <select v-model="adjustSku">
+            <option v-for="item in inventory" :key="item.skuId" :value="item.skuId">{{ item.name }} · {{ item.spec }} · 现存 {{ item.onHandQty }}</option>
+          </select>
+        </label>
+        <label>实盘数量 <input v-model="countedQty" inputmode="decimal" required></label>
+        <label>原因 <input v-model="adjustReason" required></label>
+        <button class="primary" :disabled="active">确认调整</button>
+      </form>
+      <p v-for="item in inventory" :key="item.skuId" class="ledger-line">
+        <span>{{ item.name }} · {{ item.spec }}</span>
+        <b>现存 {{ item.onHandQty }} / 预留 {{ item.reservedQty }} / 可售 {{ item.availableQty }}</b>
+      </p>
+    </div>
+
+    <div v-else-if="tab === 'staff'" class="panel">
+      <p v-for="item in staff" :key="item.staffId" class="ledger-line">
+        <span>{{ item.name }} · {{ item.staffId }}</span><b>{{ item.role }}</b>
+      </p>
+      <form class="operation-fields section-rule" @submit.prevent="changeRole">
+        <label>员工
+          <select v-model="roleStaff">
+            <option v-for="item in staff" :key="item.staffId" :value="item.staffId">{{ item.name }}</option>
+          </select>
+        </label>
+        <label>角色
+          <select v-model="roleValue"><option>CASHIER</option><option>SUPERVISOR</option></select>
+        </label>
+        <label>原因 <input v-model="roleReason" required></label>
+        <button class="primary" :disabled="active">保存角色</button>
+      </form>
+    </div>
+
+    <div v-else-if="tab === 'report' && report" class="panel">
+      <p class="muted">营业日 {{ report.businessDate }}</p>
+      <div class="ledger-line"><span>现金实收</span><b>{{ formatMoney(report.cashReceivedMinor) }}</b></div>
+      <div class="ledger-line"><span>已付现退款</span><b>{{ formatMoney(report.cashRefundedMinor) }}</b></div>
+      <div class="ledger-line"><span>净现金</span><b>{{ formatMoney(report.netCashMinor) }}</b></div>
+      <div class="ledger-line"><span>已收款订单</span><b>{{ report.paidOrderCount }}</b></div>
+      <div v-for="shift in report.shifts" :key="shift.shiftId" class="ledger-line">
+        <span>{{ shift.registerId }} · {{ shift.open ? '开放' : '已关班' }}</span>
+        <b>应有 {{ formatMoney(shift.expectedCashMinor) }}</b>
+      </div>
+      <p v-if="!report.pendingRefunds.length" class="muted">没有待付现退款</p>
+      <p v-for="item in report.pendingRefunds" :key="item.refundId" class="ledger-line">
+        <span>{{ item.orderNo }}</span><b>{{ formatMoney(item.amountMinor) }}</b>
+      </p>
+    </div>
+
+    <div v-else class="panel">
+      <p v-if="!exceptions.length" class="muted">暂无差异</p>
+      <article v-for="item in exceptions" :key="item.exceptionId" class="admin-product">
+        <strong>{{ item.kind }} · {{ item.sourceRef }}</strong>
+        <p>{{ item.summary }}</p>
+        <small>{{ item.status }}</small>
+      </article>
+    </div>
+  </section>
+</template>

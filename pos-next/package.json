@@ -1,0 +1,30 @@
+{
+  "name": "pos-next",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.3.4",
+  "scripts": {
+    "db:setup": "tsx server/setup.ts",
+    "dev:api": "tsx server/index.ts",
+    "dev": "vite --host 127.0.0.1",
+    "check": "vue-tsc --noEmit",
+    "build": "pnpm check && vite build"
+  },
+  "dependencies": {
+    "fastify": "^5.6.0",
+    "pg": "^8.16.0",
+    "vue": "^3.5.0",
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.15.0",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "playwright": "^1.58.0",
+    "tsx": "^4.20.0",
+    "typescript": "~5.9.3",
+    "vite": "^7.1.0",
+    "vue-tsc": "^3.0.0"
+  }
+}
