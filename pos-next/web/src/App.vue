@@ -51,6 +51,13 @@ const discountReason = ref('整单优惠');
 const overrideSkuId = ref('');
 const overridePrice = ref('');
 const overrideReason = ref('主管授权改价');
+const elevationToken = ref('');
+const elevationExpiresAt = ref('');
+const elevationSupervisor = ref('');
+const elevationVisible = ref(false);
+const elevationPin = ref('');
+const elevationSupervisorId = ref('SUPERVISOR-01');
+const elevationPending = ref<'override' | 'discount' | null>(null);
 const inspectedShiftId = ref('');
 const cancelVisible = ref(false);
 const cashNotTaken = ref(false);
@@ -187,6 +194,7 @@ function cartPayload(current: Order, nextLines: Map<string, string>, extras: {
   discountMinor?: string;
   discountReason?: string;
   priceBySku?: Record<string, { unitPriceMinor: string; priceOverrideReason: string }>;
+  elevationToken?: string;
 } = {}) {
   const payload: {
     expectedVersion: number;
@@ -198,6 +206,7 @@ function cartPayload(current: Order, nextLines: Map<string, string>, extras: {
     }[];
     discountMinor?: string;
     discountReason?: string;
+    elevationToken?: string;
   } = {
     expectedVersion: current.version,
     lines: Array.from(nextLines, ([id, value]) => {
@@ -221,7 +230,56 @@ function cartPayload(current: Order, nextLines: Map<string, string>, extras: {
     payload.discountMinor = extras.discountMinor;
     payload.discountReason = extras.discountReason;
   }
+  if (extras.elevationToken) payload.elevationToken = extras.elevationToken;
   return payload;
+}
+
+function elevationStillValid() {
+  return Boolean(elevationToken.value && elevationExpiresAt.value
+    && new Date(elevationExpiresAt.value).getTime() > Date.now() + 5000);
+}
+
+async function ensureElevation(scopes: ('PRICE_OVERRIDE' | 'ORDER_DISCOUNT')[]) {
+  if (register.value?.role === 'SUPERVISOR') return undefined;
+  if (elevationStillValid()) return elevationToken.value;
+  elevationPending.value = scopes.includes('PRICE_OVERRIDE') ? 'override' : 'discount';
+  elevationVisible.value = true;
+  elevationPin.value = '';
+  throw new ApiError(403, 'SUPERVISOR_REQUIRED', '请先完成主管 PIN 授权');
+}
+
+function submitElevation() {
+  return act(async () => {
+    const pendingAction = elevationPending.value;
+    const scopes: ('PRICE_OVERRIDE' | 'ORDER_DISCOUNT')[] =
+      pendingAction === 'override' ? ['PRICE_OVERRIDE', 'ORDER_DISCOUNT'] : ['ORDER_DISCOUNT', 'PRICE_OVERRIDE'];
+    const granted = await api<{
+      elevationToken: string; expiresAt: string; supervisorName: string;
+    }>('/auth/supervisor-elevation', 'POST', {
+      supervisorStaffId: elevationSupervisorId.value.trim(),
+      pin: elevationPin.value,
+      scopes,
+      ttlSeconds: 300,
+    });
+    elevationToken.value = granted.elevationToken;
+    elevationExpiresAt.value = granted.expiresAt;
+    elevationSupervisor.value = granted.supervisorName;
+    elevationVisible.value = false;
+    elevationPin.value = '';
+    if (pendingAction === 'override') await applyPriceOverride(true);
+    else if (pendingAction === 'discount') await applyDiscount(true);
+    elevationPending.value = null;
+  });
+}
+
+function openDrawer() {
+  return act(async () => {
+    if (!shift.value) return;
+    await api(storePath + '/hardware/drawer-open', 'POST', {
+      shiftId: shift.value.shiftId,
+      reason: '收银台手动开匣',
+    }, crypto.randomUUID());
+  });
 }
 
 async function updateLine(skuId: string, delta: number) {
@@ -243,22 +301,28 @@ async function updateLine(skuId: string, delta: number) {
   }
 }
 
-function applyDiscount() {
-  return act(async () => {
+async function applyDiscount(fromElevation = false) {
+  const runBody = async () => {
     const current = order.value;
     if (!current || !shift.value || current.orderStatus !== 'DRAFT' || !ownsOrder.value) return;
     const discountMinor = cashMinor(discountYuan.value);
     if (discountMinor === null) { error.value = '请输入有效优惠金额'; return; }
+    const token = BigInt(discountMinor) > 0n
+      ? await ensureElevation(['ORDER_DISCOUNT'])
+      : undefined;
     const lines = new Map(current.lines.map(line => [line.skuId, line.quantity]));
     showOrder(await api<Order>('/orders/' + current.orderId + '/cart', 'PUT', cartPayload(current, lines, {
       discountMinor,
       discountReason: discountReason.value.trim() || undefined,
+      elevationToken: token,
     })));
-  });
+  };
+  if (fromElevation) return runBody();
+  return act(runBody);
 }
 
-function applyPriceOverride() {
-  return act(async () => {
+async function applyPriceOverride(fromElevation = false) {
+  const runBody = async () => {
     const current = order.value;
     if (!current || !shift.value || current.orderStatus !== 'DRAFT' || !ownsOrder.value) return;
     if (!overrideSkuId.value) { error.value = '请选择要改价的商品行'; return; }
@@ -267,6 +331,9 @@ function applyPriceOverride() {
     if (!overrideReason.value.trim()) { error.value = '请填写改价原因'; return; }
     const lines = new Map(current.lines.map(line => [line.skuId, line.quantity]));
     if (!lines.has(overrideSkuId.value)) { error.value = '购物车中没有该商品'; return; }
+    const existing = current.lines.find(line => line.skuId === overrideSkuId.value);
+    const needsAuth = Boolean(existing && existing.listPriceMinor !== unitPriceMinor);
+    const token = needsAuth ? await ensureElevation(['PRICE_OVERRIDE']) : undefined;
     showOrder(await api<Order>('/orders/' + current.orderId + '/cart', 'PUT', cartPayload(current, lines, {
       priceBySku: {
         [overrideSkuId.value]: {
@@ -274,8 +341,11 @@ function applyPriceOverride() {
           priceOverrideReason: overrideReason.value.trim(),
         },
       },
+      elevationToken: token,
     })));
-  });
+  };
+  if (fromElevation) return runBody();
+  return act(runBody);
 }
 
 function scan() {
@@ -284,8 +354,12 @@ function scan() {
     const value = query.value.trim();
     await search(value);
     const match = results.value.items[0];
-    if (results.value.match === 'SKU' && match?.skuCode === value) {
+    const exact = results.value.match === 'SKU' && match && (match.skuCode === value || results.value.items.length === 1);
+    if (exact && match) {
       await updateLine(match.skuId, 1);
+      await api(storePath + '/hardware/scan-events', 'POST', {
+        code: value, skuId: match.skuId, note: '销售扫码',
+      }, crypto.randomUUID()).catch(() => undefined);
       query.value = '';
       await search('');
     }
@@ -665,6 +739,8 @@ function refreshOperationData() {
           <div><small>现金实收</small><b>{{ formatMoney(shift.receivedMinor) }}</b></div>
           <div v-if="shift.refundedMinor !== '0'"><small>已付现退款</small><b>{{ formatMoney(shift.refundedMinor) }}</b></div>
           <div data-testid="shift-expected"><small>应有现金</small><b>{{ formatMoney(shift.expectedCashMinor) }}</b></div>
+          <button type="button" class="top-button" :disabled="active" @click="openDrawer">手动开匣</button>
+          <small v-if="elevationStillValid()" class="muted">主管授权 · {{ elevationSupervisor }}</small>
         </div>
         <div class="workspace">
           <section class="panel catalog">
@@ -703,9 +779,10 @@ function refreshOperationData() {
               </div>
               <b>{{ formatMoney(line.linePayableMinor) }}</b>
             </div>
-            <form v-if="canEdit && register?.role === 'SUPERVISOR' && order?.lines.length"
-              class="operation-fields section-rule" @submit.prevent="applyPriceOverride">
+            <form v-if="canEdit && order?.lines.length"
+              class="operation-fields section-rule" @submit.prevent="applyPriceOverride()">
               <h3>授权改价</h3>
+              <p v-if="register?.role !== 'SUPERVISOR'" class="muted">需主管 PIN 授权后生效</p>
               <label>商品行
                 <select v-model="overrideSkuId" required>
                   <option disabled value="">选择规格</option>
@@ -718,12 +795,22 @@ function refreshOperationData() {
               <label>改价原因 <input v-model="overrideReason" required></label>
               <button :disabled="active">确认改价</button>
             </form>
-            <form v-if="canEdit && register?.role === 'SUPERVISOR' && order?.lines.length"
-              class="operation-fields" @submit.prevent="applyDiscount">
+            <form v-if="canEdit && order?.lines.length"
+              class="operation-fields" @submit.prevent="applyDiscount()">
               <h3>整单优惠</h3>
+              <p v-if="register?.role !== 'SUPERVISOR'" class="muted">需主管 PIN 授权后生效</p>
               <label>优惠金额（元） <input v-model="discountYuan" inputmode="decimal" required></label>
               <label>优惠原因 <input v-model="discountReason" required></label>
               <button :disabled="active">确认优惠</button>
+            </form>
+            <form v-if="elevationVisible" class="operation-fields section-rule" @submit.prevent="submitElevation">
+              <h3>主管授权</h3>
+              <label>主管工号 <input v-model="elevationSupervisorId" required></label>
+              <label>主管 PIN <input v-model="elevationPin" type="password" required autocomplete="one-time-code"></label>
+              <div class="action-group">
+                <button type="button" :disabled="active" @click="elevationVisible = false; elevationPending = null">取消</button>
+                <button class="primary" :disabled="active">确认授权</button>
+              </div>
             </form>
 
             <div v-if="canEdit" class="member-box">

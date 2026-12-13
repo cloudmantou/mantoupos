@@ -3,9 +3,10 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { pool, transaction } from './db.js';
 import { actorFor } from './register.js';
-import { BusinessError, checkStore, decimalQuantity, id, milli, money, mutate, parse, quantity, reasonText, requireSupervisor, version } from './http.js';
+import { BusinessError, checkStore, decimalQuantity, id, milli, money, mutate, parse, quantity, reasonText, version } from './http.js';
 import { checkVersion, lockStock, openShift, orderDetail, ownedOrder } from './order-store.js';
 import { recordHardwareEvent } from './hardware.js';
+import { resolvePricingAuthorizer, type PricingScope } from './elevation.js';
 import type { PoolClient } from 'pg';
 
 async function assertMemberVisible(client: PoolClient, storeId: string, memberId: string) {
@@ -82,6 +83,7 @@ export function orderRoutes(api: FastifyInstance) {
       memberId:id.nullable().optional(),
       discountMinor:money.optional(),
       discountReason:reasonText.optional(),
+      elevationToken:z.string().regex(/^[a-f0-9]{64}$/).optional(),
     }),request.body);
     return transaction(async client => {
       const initial=await ownedOrder(client,actor,orderId);
@@ -94,6 +96,25 @@ export function orderRoutes(api: FastifyInstance) {
            FROM order_lines WHERE order_id=$1 AND price_override_reason IS NOT NULL`,
         [orderId],
       )).rows.map(row => [row.sku_id as string, row]));
+      const neededScopes = new Set<PricingScope>();
+      for (const line of body.lines) {
+        if (line.unitPriceMinor === undefined) continue;
+        const { rows: [sku] } = await client.query(
+          'SELECT price_minor FROM skus WHERE id=$1', [line.skuId],
+        );
+        if (sku && BigInt(line.unitPriceMinor) !== BigInt(sku.price_minor)) neededScopes.add('PRICE_OVERRIDE');
+      }
+      let discountPreview = body.discountMinor !== undefined ? BigInt(body.discountMinor) : BigInt(order.discount_minor ?? 0);
+      if (body.discountMinor !== undefined && discountPreview > 0n
+        && (body.discountMinor !== String(order.discount_minor) || body.discountReason !== undefined)) {
+        neededScopes.add('ORDER_DISCOUNT');
+      }
+      let pricingAuthorizer: string | null = null;
+      if (neededScopes.size) {
+        pricingAuthorizer = await resolvePricingAuthorizer(
+          client, actor, body.elevationToken, [...neededScopes],
+        );
+      }
       let subtotal=0n;
       await client.query('DELETE FROM order_lines WHERE order_id=$1',[orderId]);
       for(const line of body.lines) {
@@ -113,12 +134,11 @@ export function orderRoutes(api: FastifyInstance) {
         if(line.unitPriceMinor !== undefined) {
           unitPrice=BigInt(line.unitPriceMinor);
           if(unitPrice !== listPrice) {
-            requireSupervisor(actor);
             if(!line.priceOverrideReason) {
               throw new BusinessError(422,'PRICE_OVERRIDE_REASON_REQUIRED','改价须填写授权原因');
             }
             overrideReason=line.priceOverrideReason;
-            overrideBy=actor.staffId;
+            overrideBy=pricingAuthorizer;
           }
         } else if(prior) {
           unitPrice=BigInt(prior.unit_price_minor);
@@ -142,12 +162,11 @@ export function orderRoutes(api: FastifyInstance) {
       let discountBy = order.discount_by ?? null;
       if(body.discountMinor !== undefined || body.discountReason !== undefined) {
         if(discount > 0n) {
-          requireSupervisor(actor);
           if(!body.discountReason && !order.discount_reason) {
             throw new BusinessError(422,'DISCOUNT_REASON_REQUIRED','整单优惠须填写授权原因');
           }
           discountReason = body.discountReason ?? order.discount_reason;
-          discountBy = actor.staffId;
+          discountBy = neededScopes.has('ORDER_DISCOUNT') ? pricingAuthorizer : order.discount_by;
         } else {
           discountReason = null;
           discountBy = null;

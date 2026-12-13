@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { pool } from './db.js';
 import { actorFor } from './register.js';
 import { BusinessError, checkStore, id, mutate, parse, reasonText, requireSupervisor } from './http.js';
+import { openShift } from './order-store.js';
 
 export async function recordHardwareEvent(
   client: PoolClient,
@@ -27,6 +28,44 @@ export async function recordHardwareEvent(
 }
 
 export function hardwareRoutes(api: FastifyInstance) {
+  api.post('/stores/:storeId/hardware/drawer-open', async (request, reply) => {
+    const actor = await actorFor(request);
+    const { storeId } = parse(z.object({ storeId: id }), request.params);
+    checkStore(actor, storeId);
+    const body = parse(z.object({
+      shiftId: id,
+      reason: reasonText,
+    }), request.body);
+    return mutate(request, reply, actor, 'drawer-open', { storeId, ...body }, async client => {
+      await openShift(client, actor, body.shiftId);
+      const eventId = await recordHardwareEvent(client, {
+        storeId, registerId: actor.registerId, staffId: actor.staffId,
+        kind: 'DRAWER_OPEN', note: body.reason,
+      });
+      return { eventId, kind: 'DRAWER_OPEN', registerId: actor.registerId, reason: body.reason };
+    });
+  });
+
+  api.post('/stores/:storeId/hardware/scan-events', async (request, reply) => {
+    const actor = await actorFor(request);
+    const { storeId } = parse(z.object({ storeId: id }), request.params);
+    checkStore(actor, storeId);
+    const body = parse(z.object({
+      code: z.string().trim().min(1).max(120),
+      skuId: id.optional(),
+      note: z.string().trim().max(120).optional(),
+    }), request.body);
+    return mutate(request, reply, actor, 'scanner-lab', { storeId, ...body }, async client => {
+      const eventId = await recordHardwareEvent(client, {
+        storeId, registerId: actor.registerId, staffId: actor.staffId,
+        kind: 'SCANNER_LAB',
+        sourceRef: body.skuId ?? body.code,
+        note: body.note ?? `扫码 ${body.code}`,
+      });
+      return { eventId, kind: 'SCANNER_LAB', code: body.code, skuId: body.skuId ?? null };
+    });
+  });
+
   api.get('/stores/:storeId/hardware/checks', async request => {
     const actor = await actorFor(request);
     requireSupervisor(actor);

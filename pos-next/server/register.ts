@@ -135,7 +135,14 @@ export function inventoryRoutes(api: FastifyInstance) {
     checkStore(actor, storeId);
     const { q } = parse(z.object({ q: z.string().trim().max(120).default('') }), request.query);
     const exactSku = q ? (await pool.query(catalogSql+' AND p.store_id=$1 AND s.code=$2 ORDER BY s.id LIMIT 40', [storeId,q])).rows : [];
-    const rows = exactSku.length ? exactSku : (await pool.query(
+    const exactCode = !exactSku.length && q ? (await pool.query(
+      catalogSql + ` AND p.store_id=$1 AND EXISTS (
+        SELECT 1 FROM catalog_codes c
+         WHERE c.enabled AND c.code=$2 AND c.product_id=p.id
+           AND (c.kind='PRODUCT' OR c.sku_id=s.id)
+      ) ORDER BY s.id LIMIT 40`, [storeId, q],
+    )).rows : [];
+    const rows = exactSku.length ? exactSku : exactCode.length ? exactCode : (await pool.query(
       catalogSql + " AND p.store_id=$1 AND ($2='' OR p.code=$2 OR p.name ILIKE '%'||$2||'%') ORDER BY p.id,s.id LIMIT 80", [storeId,q],
     )).rows;
     const items = rows.map(stockFields);

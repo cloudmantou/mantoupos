@@ -16,12 +16,26 @@ CREATE TABLE IF NOT EXISTS staff (
     salt text NOT NULL,
     password_hash text NOT NULL
 );
+ALTER TABLE staff ADD COLUMN IF NOT EXISTS pin_salt text;
+ALTER TABLE staff ADD COLUMN IF NOT EXISTS pin_hash text;
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash text PRIMARY KEY,
     staff_id text NOT NULL REFERENCES staff,
     register_id text NOT NULL REFERENCES registers,
     expires_at timestamptz NOT NULL
 );
+CREATE TABLE IF NOT EXISTS supervisor_elevations (
+    token_hash text PRIMARY KEY,
+    store_id text NOT NULL REFERENCES stores,
+    register_id text NOT NULL REFERENCES registers,
+    cashier_staff_id text NOT NULL REFERENCES staff,
+    supervisor_staff_id text NOT NULL REFERENCES staff,
+    scopes text[] NOT NULL,
+    expires_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS supervisor_elevations_register
+    ON supervisor_elevations (register_id, cashier_staff_id, expires_at DESC);
 CREATE TABLE IF NOT EXISTS shifts (
     id text PRIMARY KEY,
     store_id text NOT NULL REFERENCES stores,

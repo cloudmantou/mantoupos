@@ -10,6 +10,7 @@ import { catalogAdminRoutes } from './catalog.js';
 import { memberRoutes } from './members.js';
 import { reportRoutes } from './reports.js';
 import { hardwareRoutes } from './hardware.js';
+import { elevationRoutes } from './elevation.js';
 
 const app = Fastify({logger: {level:'info',redact:['req.headers.cookie','req.headers.authorization']}});
 app.setErrorHandler((error, request, reply) => {
@@ -27,6 +28,7 @@ await app.register(async api=>{
     }
   });
   registerRoutes(api);
+  elevationRoutes(api);
   inventoryRoutes(api);
   orderRoutes(api);
   receiptRoutes(api);

@@ -9,8 +9,9 @@ const accounts = [
   { id: 'SUPERVISOR-01', name: '主管 01', role: 'SUPERVISOR', register: null },
 ] as const;
 
+type Credentials = Record<string, string> & { pins?: Record<string, string> };
 try {
-  let passwords: Record<string, string>;
+  let passwords: Credentials;
   try {
     passwords = JSON.parse(await readFile(credentialsFile, 'utf-8'));
   } catch (error) {
@@ -19,7 +20,7 @@ try {
     await writeFile(credentialsFile, JSON.stringify(passwords, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
   }
   for (const a of accounts) {
-    if (!passwords[a.id]) throw new Error('本机测试凭据不完整');
+    if (!passwords[a.id] || typeof passwords[a.id] !== 'string') throw new Error('本机测试凭据不完整');
   }
 
   const ddl = await readFile(new URL('./schema.sql', import.meta.url), 'utf-8');
@@ -45,13 +46,27 @@ try {
       "INSERT INTO inventory(pool_id,sku_id,on_hand) VALUES ('POOL-01','SKU-X',6000), " +
       "('POOL-01','SKU-YA',4000),('POOL-01','SKU-YB',1000) ON CONFLICT DO NOTHING",
     );
+    const pins: Record<string, string> = { ...(passwords.pins ?? {}) };
     for (const account of accounts) {
       const salt = randomBytes(16).toString('hex');
       const hash = scryptSync(passwords[account.id], salt, 64).toString('hex');
       await client.query(
-        "INSERT INTO staff VALUES ($1,'STORE-01',$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+        "INSERT INTO staff(id,store_id,name,role,register_id,salt,password_hash) VALUES ($1,'STORE-01',$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
         [account.id, account.name, account.role, account.register, salt, hash],
       );
+      if (account.role === 'SUPERVISOR') {
+        if (!pins[account.id]) pins[account.id] = passwords[account.id];
+        const pinSalt = randomBytes(16).toString('hex');
+        const pinHash = scryptSync(pins[account.id], pinSalt, 64).toString('hex');
+        await client.query(
+          "UPDATE staff SET pin_salt=$2, pin_hash=$3 WHERE id=$1 AND role='SUPERVISOR'",
+          [account.id, pinSalt, pinHash],
+        );
+      }
+    }
+    if (!passwords.pins) {
+      passwords.pins = pins;
+      await writeFile(credentialsFile, JSON.stringify(passwords, null, 2) + '\n', { mode: 0o600 });
     }
     await client.query("UPDATE stores SET merchant_id='MERCHANT-01' WHERE id='STORE-01'");
     await client.query(
