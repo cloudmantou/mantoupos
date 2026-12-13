@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { pool } from './db.js';
 import { actorFor } from './register.js';
-import { BusinessError, checkStore, id, mutate, parse, reasonText, requireSupervisor } from './http.js';
+import { BusinessError, checkStore, id, money, mutate, parse, reasonText, requireSupervisor, version } from './http.js';
+import { openShift } from './order-store.js';
+import { recordHardwareEvent } from './hardware.js';
 
 async function walletForStore(storeId: string, memberId: string) {
   const { rows: [row] } = await pool.query(
@@ -125,5 +128,79 @@ export function memberRoutes(api: FastifyInstance) {
       [walletId],
     )).rows;
     return { walletId, items: [...legacy, ...current] };
+  });
+
+  api.post('/stores/:storeId/wallets/:walletId/topups', async (request, reply) => {
+    const actor = await actorFor(request);
+    const { storeId, walletId } = parse(z.object({ storeId: id, walletId: id }), request.params);
+    checkStore(actor, storeId);
+    const body = parse(z.object({
+      shiftId: id,
+      amountMinor: money,
+      tenderedMinor: money,
+      expectedWalletVersion: version,
+      note: z.string().trim().min(1).max(120).optional(),
+    }), request.body);
+    if (BigInt(body.amountMinor) <= 0n) {
+      throw new BusinessError(422, 'INVALID_INPUT', '充值金额须大于 0');
+    }
+    if (BigInt(body.tenderedMinor) < BigInt(body.amountMinor)) {
+      throw new BusinessError(422, 'INSUFFICIENT_TENDER', '实交现金不足充值金额', {
+        amountMinor: body.amountMinor,
+        tenderedMinor: body.tenderedMinor,
+      });
+    }
+    return mutate(request, reply, actor, 'wallet-topup', { storeId, walletId, ...body }, async client => {
+      await openShift(client, actor, body.shiftId);
+      const { rows: [wallet] } = await client.query(
+        `SELECT w.id, w.balance_minor, w.version, w.status, w.opening_status, a.can_view
+           FROM member_wallets w
+           JOIN wallet_store_access a ON a.wallet_id=w.id AND a.store_id=$1
+          WHERE w.id=$2 FOR UPDATE OF w`,
+        [storeId, walletId],
+      );
+      if (!wallet?.can_view) throw new BusinessError(404, 'WALLET_NOT_FOUND', '未找到本店可充值的钱包');
+      if (wallet.status !== 'ACTIVE' || wallet.opening_status !== 'APPROVED') {
+        throw new BusinessError(409, 'WALLET_TOPUP_BLOCKED', '仅已核准且正常的钱包可充值');
+      }
+      if (wallet.version !== body.expectedWalletVersion) {
+        throw new BusinessError(409, 'WALLET_VERSION_CONFLICT', '钱包余额已变化，请重新查询');
+      }
+      const changeMinor = (BigInt(body.tenderedMinor) - BigInt(body.amountMinor)).toString();
+      const topupId = randomUUID();
+      const { rows: [credited] } = await client.query(
+        `UPDATE member_wallets
+            SET balance_minor=balance_minor+$2, version=version+1
+          WHERE id=$1 AND status='ACTIVE' AND opening_status='APPROVED'
+          RETURNING balance_minor, version`,
+        [walletId, body.amountMinor],
+      );
+      if (!credited) throw new BusinessError(409, 'WALLET_TOPUP_FAILED', '钱包充值失败，请重新查询');
+      await client.query(
+        `INSERT INTO wallet_entries(id,wallet_id,store_id,kind,amount_minor,balance_after_minor,source_ref)
+         VALUES ($1,$2,$3,'TOPUP',$4,$5,$6)`,
+        [randomUUID(), walletId, storeId, body.amountMinor, credited.balance_minor, topupId],
+      );
+      await client.query(
+        `INSERT INTO wallet_topups(id,wallet_id,store_id,shift_id,register_id,staff_id,amount_minor,tendered_minor,change_minor,note)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [topupId, walletId, storeId, body.shiftId, actor.registerId, actor.staffId,
+          body.amountMinor, body.tenderedMinor, changeMinor, body.note ?? null],
+      );
+      await recordHardwareEvent(client, {
+        storeId, registerId: actor.registerId, staffId: actor.staffId,
+        kind: 'DRAWER_OPEN', sourceRef: topupId, note: '钱包现金充值开匣',
+      });
+      return {
+        topupId,
+        walletId,
+        amountMinor: body.amountMinor,
+        tenderedMinor: body.tenderedMinor,
+        changeMinor,
+        balanceMinor: credited.balance_minor.toString(),
+        version: credited.version,
+        shiftId: body.shiftId,
+      };
+    });
   });
 }

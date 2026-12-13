@@ -9,6 +9,7 @@ import { shiftRoutes } from './shifts.js';
 import { catalogAdminRoutes } from './catalog.js';
 import { memberRoutes } from './members.js';
 import { reportRoutes } from './reports.js';
+import { hardwareRoutes } from './hardware.js';
 
 const app = Fastify({logger: {level:'info',redact:['req.headers.cookie','req.headers.authorization']}});
 app.setErrorHandler((error, request, reply) => {
@@ -34,6 +35,7 @@ await app.register(async api=>{
   catalogAdminRoutes(api);
   memberRoutes(api);
   reportRoutes(api);
+  hardwareRoutes(api);
 },{prefix:'/api/v1'});
 await pool.query('SELECT id FROM stores LIMIT 1');
 await app.listen({host:'127.0.0.1',port:3001});

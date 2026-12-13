@@ -414,3 +414,43 @@ CREATE TABLE IF NOT EXISTS dining_tables (
     name text NOT NULL,
     seats integer NOT NULL DEFAULT 2
 );
+
+CREATE TABLE IF NOT EXISTS wallet_topups (
+    id text PRIMARY KEY,
+    wallet_id text NOT NULL REFERENCES member_wallets,
+    store_id text NOT NULL REFERENCES stores,
+    shift_id text NOT NULL REFERENCES shifts,
+    register_id text NOT NULL REFERENCES registers,
+    staff_id text NOT NULL REFERENCES staff,
+    amount_minor bigint NOT NULL CHECK (amount_minor > 0),
+    tendered_minor bigint NOT NULL CHECK (tendered_minor >= 0),
+    change_minor bigint NOT NULL CHECK (change_minor >= 0),
+    note text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (tendered_minor = amount_minor + change_minor)
+);
+CREATE INDEX IF NOT EXISTS wallet_topups_shift ON wallet_topups (shift_id);
+
+CREATE TABLE IF NOT EXISTS hardware_events (
+    id text PRIMARY KEY,
+    store_id text NOT NULL REFERENCES stores,
+    register_id text NOT NULL REFERENCES registers,
+    staff_id text NOT NULL REFERENCES staff,
+    kind text NOT NULL CHECK (kind IN ('DRAWER_OPEN', 'PRINT_LAB', 'SCANNER_LAB')),
+    source_ref text,
+    note text,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS hardware_events_store ON hardware_events (store_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS hardware_checks (
+    id text PRIMARY KEY,
+    store_id text NOT NULL REFERENCES stores,
+    register_id text NOT NULL REFERENCES registers,
+    device text NOT NULL CHECK (device IN ('SCANNER', 'PRINTER', 'DRAWER')),
+    result text NOT NULL CHECK (result IN ('PASS', 'FAIL', 'SKIP')),
+    note text NOT NULL,
+    staff_id text NOT NULL REFERENCES staff,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS hardware_checks_store ON hardware_checks (store_id, created_at DESC);

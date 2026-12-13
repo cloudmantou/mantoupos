@@ -5,6 +5,7 @@ import { pool, transaction } from './db.js';
 import { actorFor } from './register.js';
 import { BusinessError, checkStore, decimalQuantity, id, milli, money, mutate, parse, quantity, version } from './http.js';
 import { checkVersion, lockStock, openShift, orderDetail, ownedOrder } from './order-store.js';
+import { recordHardwareEvent } from './hardware.js';
 import type { PoolClient } from 'pg';
 
 async function assertMemberVisible(client: PoolClient, storeId: string, memberId: string) {
@@ -268,6 +269,12 @@ export function orderRoutes(api: FastifyInstance) {
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
         [paymentId,orderId,order.shift_id,actor.staffId,tendered.toString(),payable.toString(),changeMinor,body.method,walletId,channelRef],
       );
+      if(body.method==='CASH') {
+        await recordHardwareEvent(client, {
+          storeId: actor.storeId, registerId: actor.registerId, staffId: actor.staffId,
+          kind: 'DRAWER_OPEN', sourceRef: paymentId, note: '现金收款开匣',
+        });
+      }
       await client.query("UPDATE orders SET status='COMPLETED',version=version+1 WHERE id=$1",[orderId]);
       const detail=await orderDetail(client,actor.storeId,orderId);
       await client.query('INSERT INTO receipt_snapshots VALUES ($1,$2,$3)',

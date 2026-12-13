@@ -12,6 +12,7 @@ type Product = {
 type Staff = { staffId: string; name: string; role: string; registerId: string | null };
 type Report = {
   businessDate: string; cashReceivedMinor: string; walletReceivedMinor?: string; channelReceivedMinor?: string;
+  walletTopupCashMinor?: string;
   cashRefundedMinor: string; netCashMinor: string; paidOrderCount: number;
   pendingRefunds: { refundId: string; orderNo: string; amountMinor: string }[];
   shifts: { shiftId: string; registerId: string; open: boolean; expectedCashMinor: string; cashReceivedMinor: string; cashRefundedMinor: string }[];
@@ -21,11 +22,18 @@ type WalletAccess = {
   memberId: string; memberNo: string; displayName: string; walletId: string; balanceMinor: string; availableMinor: string;
   openingStatus: string; walletStatus: string; canView: boolean; canSpend: boolean;
 };
+type HardwareCheck = {
+  checkId: string; registerId: string; device: string; result: string; note: string; staffId: string; createdAt: string;
+};
+type HardwareEvent = {
+  eventId: string; registerId: string; kind: string; sourceRef: string | null; note: string | null; staffId: string; createdAt: string;
+};
+type DiningTable = { tableId: string; name: string; seats: number; areaId: string; areaName: string };
 
 const props = defineProps<{ register: RegisterContext }>();
 const emit = defineEmits<{ close: []; refresh: [] }>();
 
-const tab = ref<'catalog' | 'stock' | 'staff' | 'wallets' | 'report' | 'exceptions'>('catalog');
+const tab = ref<'catalog' | 'stock' | 'staff' | 'wallets' | 'report' | 'exceptions' | 'hardware'>('catalog');
 const error = ref('');
 const active = ref(false);
 const categories = ref<Category[]>([]);
@@ -35,6 +43,10 @@ const wallets = ref<WalletAccess[]>([]);
 const report = ref<Report | null>(null);
 const exceptions = ref<ExceptionItem[]>([]);
 const inventory = ref<{ skuId: string; name: string; spec: string; onHandQty: string; reservedQty: string; availableQty: string }[]>([]);
+const hardwareChecks = ref<HardwareCheck[]>([]);
+const hardwareEvents = ref<HardwareEvent[]>([]);
+const diningTables = ref<DiningTable[]>([]);
+const hardwareNote = ref('');
 
 const categoryName = ref('新分类');
 const productName = ref('');
@@ -53,6 +65,10 @@ const skuProductId = ref('');
 const skuSpec = ref('');
 const skuCode = ref('');
 const skuPrice = ref('10.00');
+const hwRegister = ref('T1');
+const hwDevice = ref<'SCANNER' | 'PRINTER' | 'DRAWER'>('SCANNER');
+const hwResult = ref<'PASS' | 'FAIL' | 'SKIP'>('PASS');
+const hwCheckNote = ref('本机验收通过');
 
 async function run(work: () => Promise<void>) {
   if (active.value) return;
@@ -74,10 +90,16 @@ async function load() {
   if (!reportDate.value) reportDate.value = report.value.businessDate;
   exceptions.value = (await api<{ items: ExceptionItem[] }>('/admin/legacy-exceptions')).items;
   inventory.value = (await api<{ items: typeof inventory.value }>(store + '/inventory')).items;
+  const hardware = await api<{ items: HardwareCheck[]; events: HardwareEvent[]; note: string }>(store + '/hardware/checks');
+  hardwareChecks.value = hardware.items;
+  hardwareEvents.value = hardware.events;
+  hardwareNote.value = hardware.note;
+  diningTables.value = (await api<{ items: DiningTable[] }>(store + '/dining-tables')).items;
   if (!productCategory.value && categories.value[0]) productCategory.value = categories.value[0].categoryId;
   if (!adjustSku.value && inventory.value[0]) adjustSku.value = inventory.value[0].skuId;
   if (!roleStaff.value && staff.value[0]) roleStaff.value = staff.value[0].staffId;
   if (!skuProductId.value && products.value[0]) skuProductId.value = products.value[0].productId;
+  if (!hwRegister.value) hwRegister.value = props.register.registerId;
 }
 
 onMounted(() => run(load));
@@ -193,6 +215,18 @@ function toggleWalletSpend(item: WalletAccess) {
     await load();
   });
 }
+
+function saveHardwareCheck() {
+  return run(async () => {
+    await api('/stores/STORE-01/hardware/checks', 'POST', {
+      registerId: hwRegister.value,
+      device: hwDevice.value,
+      result: hwResult.value,
+      note: hwCheckNote.value.trim(),
+    }, crypto.randomUUID());
+    await load();
+  });
+}
 </script>
 
 <template>
@@ -208,6 +242,7 @@ function toggleWalletSpend(item: WalletAccess) {
       <button :class="{ primary: tab === 'stock' }" @click="tab = 'stock'">库存调整</button>
       <button :class="{ primary: tab === 'staff' }" @click="tab = 'staff'">员工角色</button>
       <button :class="{ primary: tab === 'wallets' }" @click="tab = 'wallets'">钱包扣款</button>
+      <button :class="{ primary: tab === 'hardware' }" @click="tab = 'hardware'">硬件验收</button>
       <button :class="{ primary: tab === 'report' }" @click="tab = 'report'">营业对账</button>
       <button :class="{ primary: tab === 'exceptions' }" @click="tab = 'exceptions'">差异审阅</button>
     </div>
@@ -307,6 +342,53 @@ function toggleWalletSpend(item: WalletAccess) {
       </article>
     </div>
 
+    <div v-else-if="tab === 'hardware'" class="panel">
+      <p class="muted">{{ hardwareNote || '本机硬件验收登记，不代表真实外设已通过签字验收。' }}</p>
+      <form class="operation-fields" @submit.prevent="saveHardwareCheck">
+        <h3>登记验收结果</h3>
+        <label>终端
+          <select v-model="hwRegister">
+            <option value="T1">T1</option>
+            <option value="T2">T2</option>
+          </select>
+        </label>
+        <label>设备
+          <select v-model="hwDevice">
+            <option value="SCANNER">扫码枪</option>
+            <option value="PRINTER">小票机</option>
+            <option value="DRAWER">钱箱</option>
+          </select>
+        </label>
+        <label>结果
+          <select v-model="hwResult">
+            <option value="PASS">通过</option>
+            <option value="FAIL">未通过</option>
+            <option value="SKIP">暂缓</option>
+          </select>
+        </label>
+        <label>备注 <input v-model="hwCheckNote" required></label>
+        <button class="primary" :disabled="active">保存登记</button>
+      </form>
+      <h3 class="section-rule">最近登记</h3>
+      <p v-if="!hardwareChecks.length" class="muted">尚无验收记录</p>
+      <p v-for="item in hardwareChecks" :key="item.checkId" class="ledger-line">
+        <span>{{ item.registerId }} · {{ item.device }} · {{ item.result }}</span>
+        <small>{{ item.note }}</small>
+      </p>
+      <h3 class="section-rule">本机事件</h3>
+      <p v-if="!hardwareEvents.length" class="muted">尚无开匣/打印/扫码事件</p>
+      <p v-for="item in hardwareEvents" :key="item.eventId" class="ledger-line">
+        <span>{{ item.registerId }} · {{ item.kind }}</span>
+        <small>{{ item.note || item.sourceRef || item.eventId }}</small>
+      </p>
+      <h3 class="section-rule">餐饮桌台（只读）</h3>
+      <p class="muted">桌台仅保留模型，首版不开放开台结账。</p>
+      <p v-for="item in diningTables" :key="item.tableId" class="ledger-line">
+        <span>{{ item.areaName }} · {{ item.name }}</span>
+        <b>{{ item.seats }} 座</b>
+      </p>
+    </div>
+
     <div v-else-if="tab === 'report' && report" class="panel">
       <form class="operation-fields" @submit.prevent="loadReport">
         <label>营业日 <input v-model="reportDate" placeholder="YYYY-MM-DD" required></label>
@@ -314,7 +396,8 @@ function toggleWalletSpend(item: WalletAccess) {
       </form>
       <p class="muted">营业日 {{ report.businessDate }}</p>
       <div class="ledger-line"><span>现金实收</span><b>{{ formatMoney(report.cashReceivedMinor) }}</b></div>
-      <div class="ledger-line"><span>钱包实收</span><b>{{ formatMoney(report.walletReceivedMinor ?? '0') }}</b></div>
+      <div class="ledger-line"><span>其中钱包充值现金</span><b>{{ formatMoney(report.walletTopupCashMinor ?? '0') }}</b></div>
+      <div class="ledger-line"><span>钱包消费实收</span><b>{{ formatMoney(report.walletReceivedMinor ?? '0') }}</b></div>
       <div class="ledger-line"><span>扫码实收</span><b>{{ formatMoney(report.channelReceivedMinor ?? '0') }}</b></div>
       <div class="ledger-line"><span>已付现退款</span><b>{{ formatMoney(report.cashRefundedMinor) }}</b></div>
       <div class="ledger-line"><span>净现金</span><b>{{ formatMoney(report.netCashMinor) }}</b></div>

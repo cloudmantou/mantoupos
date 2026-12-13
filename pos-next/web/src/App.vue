@@ -44,6 +44,8 @@ const memberQuery = ref('');
 const memberHits = ref<MemberHit[]>([]);
 const wallet = ref<WalletView | null>(null);
 const walletEntries = ref<WalletEntry[]>([]);
+const topupAmount = ref('50.00');
+const topupTender = ref('50.00');
 const inspectedShiftId = ref('');
 const cancelVisible = ref(false);
 const cashNotTaken = ref(false);
@@ -460,6 +462,31 @@ function attachMember(memberId: string) {
   });
 }
 
+function topupWallet() {
+  return act(async () => {
+    if (!shift.value || !wallet.value) return;
+    const amountMinor = cashMinor(topupAmount.value);
+    const tenderedMinor = cashMinor(topupTender.value);
+    if (!amountMinor || BigInt(amountMinor) <= 0n) {
+      error.value = '请输入有效充值金额';
+      return;
+    }
+    if (!tenderedMinor || BigInt(tenderedMinor) < BigInt(amountMinor)) {
+      error.value = '实交现金须不少于充值金额';
+      return;
+    }
+    await api(storePath + '/wallets/' + wallet.value.walletId + '/topups', 'POST', {
+      shiftId: shift.value.shiftId,
+      amountMinor,
+      tenderedMinor,
+      expectedWalletVersion: wallet.value.version,
+      note: '收银台现金充值',
+    }, crypto.randomUUID());
+    await loadWallet(wallet.value.memberId);
+    await refreshContext();
+  });
+}
+
 function viewOrder(id: string) {
   return act(async () => {
     await checkOrder(id);
@@ -608,6 +635,13 @@ function refreshOperationData() {
               <p v-if="order?.memberName" class="muted">当前会员 {{ order.memberName }}</p>
               <p v-if="wallet" class="muted">账面 {{ formatMoney(wallet.balanceMinor) }} · 可用 {{ formatMoney(wallet.availableMinor) }} · 期初 {{ wallet.openingStatus }}{{ wallet.canSpend ? ' · 本店可扣钱包' : ' · 本店暂不扣钱包' }}</p>
               <p v-if="wallet && wallet.differenceMinor !== '0'" class="muted">期初差额 {{ formatMoney(wallet.differenceMinor) }}（账面 {{ formatMoney(wallet.snapshotBalanceMinor) }} / 流水净额 {{ formatMoney(wallet.ledgerNetMinor) }}）</p>
+              <form v-if="wallet && wallet.openingStatus === 'APPROVED' && wallet.walletStatus === 'ACTIVE'"
+                class="operation-fields section-rule" @submit.prevent="topupWallet">
+                <h3>钱包现金充值</h3>
+                <label>充值金额（元） <input v-model="topupAmount" inputmode="decimal" required></label>
+                <label>实交现金（元） <input v-model="topupTender" inputmode="decimal" required></label>
+                <button class="primary" :disabled="active">确认充值并开匣</button>
+              </form>
               <div v-if="walletEntries.length" class="wallet-entries">
                 <small>钱包流水</small>
                 <p v-for="entry in walletEntries" :key="entry.entryId" class="ledger-line">

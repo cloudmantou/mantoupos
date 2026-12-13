@@ -21,9 +21,13 @@ export function reportRoutes(api: FastifyInstance) {
       [query.storeId],
     )).rows[0].d;
     const { rows: [cash] } = await pool.query(
-      `SELECT COALESCE(sum(p.received_minor) FILTER (WHERE p.method='CASH'),0)::text AS "cashReceivedMinor",
+      `SELECT (COALESCE(sum(p.received_minor) FILTER (WHERE p.method='CASH'),0)
+               + COALESCE((SELECT sum(t.amount_minor) FROM wallet_topups t JOIN shifts ts ON ts.id=t.shift_id
+                            WHERE ts.store_id=$1 AND ts.business_date=$2::date),0))::text AS "cashReceivedMinor",
               COALESCE(sum(p.received_minor) FILTER (WHERE p.method='WALLET'),0)::text AS "walletReceivedMinor",
               COALESCE(sum(p.received_minor) FILTER (WHERE p.method IN ('WECHAT','ALIPAY')),0)::text AS "channelReceivedMinor",
+              COALESCE((SELECT sum(t.amount_minor) FROM wallet_topups t JOIN shifts ts ON ts.id=t.shift_id
+                         WHERE ts.store_id=$1 AND ts.business_date=$2::date),0)::text AS "walletTopupCashMinor",
               COALESCE((SELECT sum(d.amount_minor) FROM refund_cash_disbursements d
                          JOIN shifts s ON s.id=d.payout_shift_id
                         WHERE s.store_id=$1 AND d.business_date=$2::date),0)::text AS "cashRefundedMinor",
@@ -35,7 +39,8 @@ export function reportRoutes(api: FastifyInstance) {
     const { rows: shifts } = await pool.query(
       `SELECT sh.id AS "shiftId", sh.register_id AS "registerId", sh.opening_cash::text AS "openingCashMinor",
               sh.closed_at IS NULL AS open,
-              COALESCE((SELECT sum(received_minor) FROM payments p WHERE p.shift_id=sh.id AND p.method='CASH'),0)::text AS "cashReceivedMinor",
+              (COALESCE((SELECT sum(received_minor) FROM payments p WHERE p.shift_id=sh.id AND p.method='CASH'),0)
+               + COALESCE((SELECT sum(amount_minor) FROM wallet_topups t WHERE t.shift_id=sh.id),0))::text AS "cashReceivedMinor",
               COALESCE((SELECT sum(amount_minor) FROM refund_cash_disbursements d WHERE d.payout_shift_id=sh.id),0)::text AS "cashRefundedMinor",
               sc.summary
          FROM shifts sh LEFT JOIN shift_closures sc ON sc.shift_id=sh.id
@@ -59,6 +64,7 @@ export function reportRoutes(api: FastifyInstance) {
       cashReceivedMinor: cash.cashReceivedMinor,
       walletReceivedMinor: cash.walletReceivedMinor,
       channelReceivedMinor: cash.channelReceivedMinor,
+      walletTopupCashMinor: cash.walletTopupCashMinor,
       cashRefundedMinor: cash.cashRefundedMinor,
       netCashMinor: (received - refunded).toString(),
       paidOrderCount: cash.paidOrderCount,
