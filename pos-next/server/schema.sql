@@ -364,6 +364,10 @@ CREATE TABLE IF NOT EXISTS purchase_receipt_lines (
 );
 
 ALTER TABLE inventory_movements ADD COLUMN IF NOT EXISTS purchase_receipt_line_id text REFERENCES purchase_receipt_lines;
+ALTER TABLE inventory_movements ADD COLUMN IF NOT EXISTS unit_cost_minor bigint CHECK (unit_cost_minor IS NULL OR unit_cost_minor >= 0);
+ALTER TABLE inventory_movements ADD COLUMN IF NOT EXISTS cogs_minor bigint CHECK (cogs_minor IS NULL OR cogs_minor >= 0);
+ALTER TABLE order_lines ADD COLUMN IF NOT EXISTS unit_cost_minor bigint CHECK (unit_cost_minor IS NULL OR unit_cost_minor >= 0);
+ALTER TABLE order_lines ADD COLUMN IF NOT EXISTS cogs_minor bigint CHECK (cogs_minor IS NULL OR cogs_minor >= 0);
 ALTER TABLE inventory_movements DROP CONSTRAINT IF EXISTS inventory_movement_direction;
 ALTER TABLE inventory_movements ADD CONSTRAINT inventory_movement_direction CHECK (
     (adjustment_id IS NULL AND return_receipt_id IS NULL AND purchase_receipt_line_id IS NULL

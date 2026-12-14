@@ -52,6 +52,18 @@ type StockMovement = {
   movementId: string; skuId: string; productName: string; spec: string; kind: string;
   quantityDelta: string; createdAt: string; purchaseReceiptId?: string | null;
   purchaseDocumentRef?: string | null; orderId?: string | null; adjustmentId?: string | null;
+  unitCostMinor?: string | null; cogsMinor?: string | null;
+};
+type PurchaseLineDraft = { key: string; skuId: string; quantity: string; unitCost: string };
+type InventoryDaily = {
+  businessDate: string;
+  totals: { purchaseCostMinor: string; saleCogsMinor: string; closingValueMinor: string };
+  items: {
+    skuId: string; name: string; spec: string;
+    openingQty: string; purchaseQty: string; purchaseCostMinor: string;
+    saleQty: string; saleCogsMinor: string; returnQty: string; adjustQty: string;
+    closingQty: string; closingValueMinor: string;
+  }[];
 };
 type Supplier = { supplierId: string; name: string; note: string | null };
 type PurchaseReceipt = {
@@ -92,9 +104,9 @@ const adjustWalletId = ref('');
 const adjustAmount = ref('1.00');
 const adjustSigned = ref<'CREDIT' | 'DEBIT'>('CREDIT');
 const walletAdjustReason = ref('余款调整');
-const purchaseSku = ref('');
-const purchaseQty = ref('10');
-const purchaseCost = ref('8.00');
+const purchaseLines = ref<PurchaseLineDraft[]>([
+  { key: crypto.randomUUID(), skuId: '', quantity: '10', unitCost: '8.00' },
+]);
 const purchaseSupplier = ref('');
 const purchaseRef = ref('');
 const purchaseNote = ref('本机采购入库');
@@ -102,6 +114,8 @@ const supplierName = ref('');
 const ledgerSku = ref('');
 const reorderSku = ref('');
 const reorderQty = ref('2');
+const inventoryDaily = ref<InventoryDaily | null>(null);
+const inventoryDate = ref('');
 
 async function run(work: () => Promise<void>) {
   if (active.value) return;
@@ -135,9 +149,18 @@ async function load() {
   diningTables.value = (await api<{ items: DiningTable[] }>(store + '/dining-tables')).items;
   if (!productCategory.value && categories.value[0]) productCategory.value = categories.value[0].categoryId;
   if (!adjustSku.value && inventory.value[0]) adjustSku.value = inventory.value[0].skuId;
-  if (!purchaseSku.value && inventory.value[0]) purchaseSku.value = inventory.value[0].skuId;
+  if (inventory.value[0]) {
+    for (const line of purchaseLines.value) {
+      if (!line.skuId) line.skuId = inventory.value[0].skuId;
+    }
+  }
   if (!reorderSku.value && inventory.value[0]) reorderSku.value = inventory.value[0].skuId;
   if (!purchaseSupplier.value && suppliers.value[0]) purchaseSupplier.value = suppliers.value[0].supplierId;
+  const invDateQuery = inventoryDate.value ? '&businessDate=' + encodeURIComponent(inventoryDate.value) : '';
+  inventoryDaily.value = await api<InventoryDaily>(
+    '/reports/inventory-daily?storeId=STORE-01&poolId=POOL-01' + invDateQuery,
+  );
+  if (!inventoryDate.value) inventoryDate.value = inventoryDaily.value.businessDate;
   if (!roleStaff.value && staff.value[0]) roleStaff.value = staff.value[0].staffId;
   if (!skuProductId.value && products.value[0]) skuProductId.value = products.value[0].productId;
   if (!hwRegister.value) hwRegister.value = props.register.registerId;
@@ -229,24 +252,58 @@ function createSupplier() {
   });
 }
 
+function addPurchaseLine() {
+  purchaseLines.value.push({
+    key: crypto.randomUUID(),
+    skuId: inventory.value[0]?.skuId ?? '',
+    quantity: '1',
+    unitCost: '8.00',
+  });
+}
+
+function removePurchaseLine(key: string) {
+  if (purchaseLines.value.length <= 1) return;
+  purchaseLines.value = purchaseLines.value.filter(line => line.key !== key);
+}
+
 function postPurchase() {
   return run(async () => {
-    const unitCostMinor = cashMinor(purchaseCost.value);
-    if (!unitCostMinor) { error.value = '请输入有效进价'; return; }
-    if (!purchaseQty.value.trim()) { error.value = '请输入入库数量'; return; }
+    const lines = [];
+    for (const line of purchaseLines.value) {
+      const unitCostMinor = cashMinor(line.unitCost);
+      if (!unitCostMinor) { error.value = '请输入有效进价'; return; }
+      if (!line.quantity.trim() || !line.skuId) { error.value = '请完整填写入库行'; return; }
+      lines.push({ skuId: line.skuId, quantity: line.quantity.trim(), unitCostMinor });
+    }
+    const skuSet = new Set(lines.map(line => line.skuId));
+    if (skuSet.size !== lines.length) { error.value = '同一单据请合并相同规格'; return; }
     await api('/stock-pools/POOL-01/purchase-receipts', 'POST', {
       supplierId: purchaseSupplier.value || undefined,
       documentRef: purchaseRef.value.trim() || undefined,
       note: purchaseNote.value.trim() || undefined,
-      lines: [{
-        skuId: purchaseSku.value,
-        quantity: purchaseQty.value.trim(),
-        unitCostMinor,
-      }],
+      lines,
     }, crypto.randomUUID());
-    purchaseQty.value = '10';
+    purchaseLines.value = [{
+      key: crypto.randomUUID(),
+      skuId: inventory.value[0]?.skuId ?? '',
+      quantity: '10',
+      unitCost: '8.00',
+    }];
     await load();
     emit('refresh');
+  });
+}
+
+function loadInventoryDaily() {
+  return run(async () => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(inventoryDate.value)) {
+      error.value = '营业日格式应为 YYYY-MM-DD';
+      return;
+    }
+    inventoryDaily.value = await api<InventoryDaily>(
+      '/reports/inventory-daily?storeId=STORE-01&poolId=POOL-01&businessDate='
+      + encodeURIComponent(inventoryDate.value),
+    );
   });
 }
 
@@ -431,14 +488,18 @@ function adjustWallet() {
       </p>
 
       <form class="operation-fields section-rule" @submit.prevent="postPurchase">
-        <h3>采购入库</h3>
-        <label>规格
-          <select v-model="purchaseSku">
-            <option v-for="item in inventory" :key="item.skuId" :value="item.skuId">{{ item.name }} · {{ item.spec }}</option>
-          </select>
-        </label>
-        <label>数量 <input v-model="purchaseQty" inputmode="decimal" required></label>
-        <label>进价（元） <input v-model="purchaseCost" inputmode="decimal" required></label>
+        <h3>采购入库（可多行）</h3>
+        <div v-for="line in purchaseLines" :key="line.key" class="operation-fields">
+          <label>规格
+            <select v-model="line.skuId" required>
+              <option v-for="item in inventory" :key="item.skuId" :value="item.skuId">{{ item.name }} · {{ item.spec }}</option>
+            </select>
+          </label>
+          <label>数量 <input v-model="line.quantity" inputmode="decimal" required></label>
+          <label>进价（元） <input v-model="line.unitCost" inputmode="decimal" required></label>
+          <button type="button" :disabled="active || purchaseLines.length <= 1" @click="removePurchaseLine(line.key)">删除行</button>
+        </div>
+        <button type="button" :disabled="active" @click="addPurchaseLine">加一行</button>
         <label>供应商
           <select v-model="purchaseSupplier">
             <option value="">不指定</option>
@@ -491,9 +552,26 @@ function adjustWallet() {
       </form>
       <p v-if="!movements.length" class="muted">暂无库存流水</p>
       <p v-for="item in movements" :key="item.movementId" class="ledger-line">
-        <span>{{ item.kind }} · {{ item.productName }} · {{ item.spec }}</span>
+        <span>{{ item.kind }} · {{ item.productName }} · {{ item.spec }}
+          <template v-if="item.kind === 'SALE' && item.cogsMinor"> · 成本 {{ formatMoney(item.cogsMinor) }}</template>
+        </span>
         <b>{{ item.quantityDelta }}</b>
       </p>
+
+      <form class="operation-fields section-rule" @submit.prevent="loadInventoryDaily">
+        <h3>进销存日报</h3>
+        <label>营业日 <input v-model="inventoryDate" placeholder="YYYY-MM-DD" required></label>
+        <button :disabled="active">按日期查询</button>
+      </form>
+      <template v-if="inventoryDaily">
+        <div class="ledger-line"><span>采购进货额</span><b>{{ formatMoney(inventoryDaily.totals.purchaseCostMinor) }}</b></div>
+        <div class="ledger-line"><span>销售成本</span><b>{{ formatMoney(inventoryDaily.totals.saleCogsMinor) }}</b></div>
+        <div class="ledger-line"><span>期末货值</span><b>{{ formatMoney(inventoryDaily.totals.closingValueMinor) }}</b></div>
+        <p v-for="item in inventoryDaily.items" :key="item.skuId" class="ledger-line">
+          <span>{{ item.name }} · {{ item.spec }} · 期初 {{ item.openingQty }} / 进 {{ item.purchaseQty }} / 销 {{ item.saleQty }} / 期末 {{ item.closingQty }}</span>
+          <b>货值 {{ formatMoney(item.closingValueMinor) }}</b>
+        </p>
+      </template>
     </div>
 
     <div v-else-if="tab === 'staff'" class="panel">

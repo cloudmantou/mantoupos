@@ -325,11 +325,22 @@ export function orderRoutes(api: FastifyInstance) {
         throw new BusinessError(409,'RESERVATION_INVALID','库存预留无效，请核对订单');
       }
       for(const line of stock) {
+        const unitCost = BigInt(line.avg_cost_minor ?? 0);
+        const qty = BigInt(line.quantity);
+        const cogs = (qty * unitCost + 500n) / 1000n;
         await client.query('UPDATE inventory SET reserved=reserved-$3,on_hand=on_hand-$3 WHERE pool_id=$1 AND sku_id=$2',
           [line.pool_id,line.sku_id,line.quantity]);
+        await client.query(
+          'UPDATE order_lines SET unit_cost_minor=$2, cogs_minor=$3 WHERE id=$1',
+          [line.line_id, unitCost.toString(), cogs.toString()],
+        );
         await client.query("UPDATE reservations SET status='CONSUMED' WHERE line_id=$1",[line.line_id]);
-        await client.query('INSERT INTO inventory_movements(id,pool_id,sku_id,order_id,line_id,delta) VALUES ($1,$2,$3,$4,$5,$6)',
-          [randomUUID(),line.pool_id,line.sku_id,orderId,line.line_id,(-BigInt(line.quantity)).toString()]);
+        await client.query(
+          `INSERT INTO inventory_movements(id,pool_id,sku_id,order_id,line_id,delta,unit_cost_minor,cogs_minor)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [randomUUID(),line.pool_id,line.sku_id,orderId,line.line_id,(-qty).toString(),
+            unitCost.toString(), cogs.toString()],
+        );
       }
       const paymentId=randomUUID();
       const receiptSnapshotId=randomUUID();

@@ -220,6 +220,7 @@ export function inventoryRoutes(api: FastifyInstance) {
       `SELECT m.id AS "movementId", m.pool_id AS "stockPoolId", m.sku_id AS "skuId",
               p.name AS "productName", s.spec,
               m.order_id AS "orderId", m.line_id AS "orderLineId", m.delta,
+              m.unit_cost_minor::text AS "unitCostMinor", m.cogs_minor::text AS "cogsMinor",
               m.created_at AS "createdAt", m.return_receipt_id AS "returnReceiptId",
               m.adjustment_id AS "adjustmentId", m.purchase_receipt_line_id AS "purchaseReceiptLineId",
               pr.id AS "purchaseReceiptId", pr.document_ref AS "purchaseDocumentRef",

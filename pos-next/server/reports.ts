@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { pool } from './db.js';
 import { actorFor } from './register.js';
-import { BusinessError, checkStore, id, mutate, parse, requireSupervisor } from './http.js';
+import { BusinessError, checkStore, decimalQuantity, id, mutate, parse, requireSupervisor } from './http.js';
 
 export function reportRoutes(api: FastifyInstance) {
   api.get('/reports/daily-reconciliation', async request => {
@@ -73,6 +73,102 @@ export function reportRoutes(api: FastifyInstance) {
         ...shift,
         expectedCashMinor: (BigInt(shift.openingCashMinor) + BigInt(shift.cashReceivedMinor) - BigInt(shift.cashRefundedMinor)).toString(),
       })),
+    };
+  });
+
+  api.get('/reports/inventory-daily', async request => {
+    const actor = await actorFor(request);
+    requireSupervisor(actor);
+    const query = parse(z.object({
+      storeId: id,
+      poolId: id.default('POOL-01'),
+      businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    }), request.query);
+    checkStore(actor, query.storeId);
+    const stockPool = await pool.query(
+      'SELECT id FROM stock_pools WHERE id=$1 AND store_id=$2',
+      [query.poolId, query.storeId],
+    );
+    if (!stockPool.rowCount) throw new BusinessError(403, 'POOL_FORBIDDEN', '当前终端无权访问此库存池');
+    const date = query.businessDate ?? (await pool.query(
+      `SELECT to_char(now() AT TIME ZONE zone,'YYYY-MM-DD') AS d FROM stores WHERE id=$1`,
+      [query.storeId],
+    )).rows[0].d;
+    const { rows } = await pool.query(
+      `WITH day_move AS (
+         SELECT m.sku_id,
+                COALESCE(sum(m.delta) FILTER (WHERE m.purchase_receipt_line_id IS NOT NULL),0) AS purchase_milli,
+                COALESCE(sum(pl.line_cost_minor) FILTER (WHERE m.purchase_receipt_line_id IS NOT NULL),0) AS purchase_cost,
+                COALESCE(sum(-m.delta) FILTER (
+                  WHERE m.purchase_receipt_line_id IS NULL AND m.return_receipt_id IS NULL AND m.adjustment_id IS NULL
+                ),0) AS sale_milli,
+                COALESCE(sum(m.cogs_minor) FILTER (
+                  WHERE m.purchase_receipt_line_id IS NULL AND m.return_receipt_id IS NULL AND m.adjustment_id IS NULL
+                ),0) AS sale_cogs,
+                COALESCE(sum(m.delta) FILTER (WHERE m.return_receipt_id IS NOT NULL),0) AS return_milli,
+                COALESCE(sum(m.delta) FILTER (WHERE m.adjustment_id IS NOT NULL),0) AS adjust_milli
+           FROM inventory_movements m
+           JOIN stock_pools sp ON sp.id=m.pool_id AND sp.store_id=$1
+           JOIN stores st ON st.id=sp.store_id
+           LEFT JOIN purchase_receipt_lines pl ON pl.id=m.purchase_receipt_line_id
+          WHERE m.pool_id=$2
+            AND (m.created_at AT TIME ZONE st.zone)::date = $3::date
+          GROUP BY m.sku_id
+       )
+       SELECT i.sku_id AS "skuId", p.name, s.spec,
+              i.on_hand AS "closingMilli", i.avg_cost_minor::text AS "avgCostMinor",
+              COALESCE(d.purchase_milli,0) AS "purchaseMilli",
+              COALESCE(d.purchase_cost,0)::text AS "purchaseCostMinor",
+              COALESCE(d.sale_milli,0) AS "saleMilli",
+              COALESCE(d.sale_cogs,0)::text AS "saleCogsMinor",
+              COALESCE(d.return_milli,0) AS "returnMilli",
+              COALESCE(d.adjust_milli,0) AS "adjustMilli"
+         FROM inventory i
+         JOIN skus s ON s.id=i.sku_id
+         JOIN products p ON p.id=s.product_id
+         LEFT JOIN day_move d ON d.sku_id=i.sku_id
+        WHERE i.pool_id=$2
+        ORDER BY p.id, s.id`,
+      [query.storeId, query.poolId, date],
+    );
+    const items = rows.map(row => {
+      const closing = BigInt(row.closingMilli);
+      const purchase = BigInt(row.purchaseMilli);
+      const sale = BigInt(row.saleMilli);
+      const ret = BigInt(row.returnMilli);
+      const adjust = BigInt(row.adjustMilli);
+      const opening = closing - purchase + sale - ret - adjust;
+      const avg = BigInt(row.avgCostMinor);
+      return {
+        skuId: row.skuId,
+        name: row.name,
+        spec: row.spec,
+        openingQty: decimalQuantity(opening),
+        purchaseQty: decimalQuantity(purchase),
+        purchaseCostMinor: row.purchaseCostMinor,
+        saleQty: decimalQuantity(sale),
+        saleCogsMinor: row.saleCogsMinor,
+        returnQty: decimalQuantity(ret),
+        adjustQty: decimalQuantity(adjust),
+        closingQty: decimalQuantity(closing),
+        avgCostMinor: row.avgCostMinor,
+        closingValueMinor: ((closing * avg) / 1000n).toString(),
+      };
+    }).filter(item =>
+      item.openingQty !== '0' || item.purchaseQty !== '0' || item.saleQty !== '0'
+      || item.returnQty !== '0' || item.adjustQty !== '0' || item.closingQty !== '0',
+    );
+    const totals = items.reduce((acc, item) => ({
+      purchaseCostMinor: (BigInt(acc.purchaseCostMinor) + BigInt(item.purchaseCostMinor)).toString(),
+      saleCogsMinor: (BigInt(acc.saleCogsMinor) + BigInt(item.saleCogsMinor)).toString(),
+      closingValueMinor: (BigInt(acc.closingValueMinor) + BigInt(item.closingValueMinor)).toString(),
+    }), { purchaseCostMinor: '0', saleCogsMinor: '0', closingValueMinor: '0' });
+    return {
+      storeId: query.storeId,
+      stockPoolId: query.poolId,
+      businessDate: date,
+      totals,
+      items,
     };
   });
 
